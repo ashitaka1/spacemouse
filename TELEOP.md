@@ -302,12 +302,16 @@ The service ends the move and calls `Stop` on the arm when:
   longer than 350 ms.
 
 The service calls `Stop` before it waits for the streamed call to return, and
-it waits no longer than 2 s for that. It then stops as if it had received the
-`stop` command: `status`
-reports `"running": false` and the error in `last_error`, and the service logs
-the error. The arm moves again only after the `start` command, and only after
-every axis of the input has been back inside the deadband. A deflection that
-the user has held through the failure moves nothing.
+it waits no longer than 2 s for that. `status` then reports the error in
+`last_error`, and the service logs it. When the arm reported the error, the
+service stays started, because the arm also ends a move when something bumps
+it, and the user is at the controls. The arm moves again after one second,
+once every axis of the input has been back inside the deadband. After any
+other failure the service stops as if it had received the `stop` command:
+`status` reports `"running": false`, and the arm moves again only after the
+`start` command and only after every axis has been back inside the deadband.
+Either way, a deflection that the user has held through the failure moves
+nothing.
 
 When a move cannot start, for example because the arm's joint positions cannot
 be read, the service stays started. It waits one second and for the input to
