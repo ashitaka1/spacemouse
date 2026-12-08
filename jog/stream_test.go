@@ -359,6 +359,12 @@ type streamArm struct {
 	// when the stream is closed, refuses it with this error, as an arm does
 	// whose refusal arrives after a short stream has been closed.
 	refuseAtClose error
+	// When set, another client's move holds the arm: on the next stream's
+	// first batch the arm moves joint 0 by otherMoveRads, and it refuses the
+	// stream with refuseErr after otherMoveRefuseAfter, or with refuseErr as
+	// soon as the stream is cancelled when otherMoveRefuseAfter is zero.
+	otherMoveRads        float64
+	otherMoveRefuseAfter time.Duration
 	// Share of real time at which the arm executes a trajectory.
 	speed float64
 	// The most trajectory time that the arm has held unexecuted.
@@ -478,6 +484,29 @@ func (a *streamArm) runStream(
 				return nil
 			}
 			a.mu.Lock()
+			if refuseErr := a.refuseErr; refuseErr != nil && (a.otherMoveRads != 0 || a.otherMoveRefuseAfter != 0) {
+				a.refuseErr = nil
+				a.joints = append([]referenceframe.Input(nil), a.joints...)
+				a.joints[0] += a.otherMoveRads
+				wait := a.otherMoveRefuseAfter
+				a.otherMoveRads, a.otherMoveRefuseAfter = 0, 0
+				a.mu.Unlock()
+				// The arm keeps taking batches until the refusal arrives, as a
+				// gRPC client sends them before the server's answer.
+				var refuse <-chan time.Time
+				if wait > 0 {
+					refuse = time.After(wait)
+				}
+				for {
+					select {
+					case <-refuse:
+						return refuseErr
+					case <-ctx.Done():
+						return refuseErr
+					case <-batches:
+					}
+				}
+			}
 			if refuseErr := a.refuseErr; refuseErr != nil {
 				a.refuseErr = nil
 				a.mu.Unlock()
@@ -889,6 +918,59 @@ func TestStreamed_ArmBusyWithAnotherMoveIsNotStopped(t *testing.T) {
 	a.waitForStream(t)
 	test.That(t, streamCount(a), test.ShouldEqual, 2)
 	test.That(t, j.status()["last_error"], test.ShouldBeNil)
+}
+
+// refusedWhileAnotherMoveRuns has another client's move shift joint 0 by
+// shiftDeg when the service's stream starts, and the arm refuse the stream
+// refuseAfter later; it returns the number of stops the arm received.
+func refusedWhileAnotherMoveRuns(t *testing.T, shiftDeg float64, refuseAfter time.Duration) int {
+	t.Helper()
+	j, a, in := streamedJog(t, nil)
+	a.mu.Lock()
+	a.refuseErr = errors.New(busyErrText)
+	a.otherMoveRads = shiftDeg * math.Pi / 180
+	a.otherMoveRefuseAfter = refuseAfter
+	a.mu.Unlock()
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	waitForNoSession(t, j)
+	test.That(t, j.status()["last_error"], test.ShouldContainSubstring, "was not stopped")
+	_, _, stops, _ := a.snapshot()
+	return stops
+}
+
+func TestStreamed_RefusalAfterAReadingShowsTheOtherMoveIsNotStopped(t *testing.T) {
+	// A joint reading arrives before the refusal and shows the arm moved by
+	// the other client's move, close to the service's trajectory.
+	test.That(t, refusedWhileAnotherMoveRuns(t, 1, 120*time.Millisecond), test.ShouldEqual, 0)
+}
+
+func TestStreamed_RefusalAfterAReadingOffTheTrajectoryIsNotStopped(t *testing.T) {
+	// A joint reading arrives before the refusal and shows the arm far from
+	// the service's trajectory, which ends the move before the refusal does.
+	test.That(t, refusedWhileAnotherMoveRuns(t, 5, 120*time.Millisecond), test.ShouldEqual, 0)
+}
+
+func TestStreamed_RefusalThatRacesACancellationIsNotStopped(t *testing.T) {
+	j, a, in := streamedJog(t, nil)
+	a.mu.Lock()
+	a.refuseErr = errors.New(busyErrText)
+	a.otherMoveRads = 1e-3
+	a.mu.Unlock()
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	time.Sleep(30 * time.Millisecond)
+	j.moveMu.Lock()
+	s := j.session
+	j.moveMu.Unlock()
+	test.That(t, s, test.ShouldNotBeNil)
+	s.cancel()
+	waitForNoSession(t, j)
+
+	_, _, stops, _ := a.snapshot()
+	test.That(t, stops, test.ShouldEqual, 0)
 }
 
 func TestStreamed_ArmBusyAfterRunningTheStreamIsStopped(t *testing.T) {

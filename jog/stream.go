@@ -43,6 +43,9 @@ const (
 	// return after it has cancelled them.
 	streamAbandonTimeout = 2 * time.Second
 	streamWarnInterval   = time.Second
+	// How long after its first batch the arm can still refuse a stream
+	// because another client's move is running: a round trip, with a margin.
+	streamRefusalWindow = 200 * time.Millisecond
 
 	// How often the service reads the arm's joint positions to find how far
 	// along the trajectory the arm is, and how long one reading may take.
@@ -515,10 +518,14 @@ func (a *armProgress) observe(sample jointSample) float64 {
 // input is idle and the trajectory is at rest. When runStream returns an error
 // it has stopped the arm, unless the error is an armBusyError: the arm then
 // refused the move because another client is moving it, and a stop would
-// cancel that client's move. runStream treats the refusal so only until a
-// joint reading has shown the arm running the service's trajectory; after
-// that, the stream is the service's own and an error that ends it stops the
-// arm whatever its message.
+// cancel that client's move. The arm refuses a move within a round trip of
+// its start, so runStream treats the error as a refusal only when the streamed
+// call ended within streamRefusalWindow of the first batch. A stream that the
+// arm has kept open longer is the service's own, and an error that ends it
+// stops the arm whatever its message. Motion of the arm is no evidence either
+// way, because the other client's move moves it too, so an error that
+// runStream itself raises in the window, such as a joint reading off the
+// trajectory, waits out the window for a refusal before it stops the arm.
 //
 // An arm that runs slower than the trajectory's clock, as a Universal Robots
 // arm does with its speed slider below 100%, executes every point late. If
@@ -547,9 +554,13 @@ func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 	batches := make(chan []arm.TrajectoryPoint)
 	responses := make(chan arm.Response)
 	rpcDone := make(chan struct{})
-	var rpcErr error
+	var (
+		rpcErr     error
+		rpcEndedAt time.Time
+	)
 	go func() {
 		rpcErr = j.arm.MoveThroughJointPositionsStreamed(rpcCtx, batches, responses, nil)
+		rpcEndedAt = time.Now()
 		close(responses)
 		close(rpcDone)
 	}()
@@ -568,11 +579,36 @@ func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 			err = errors.Join(err, fmt.Errorf("stop arm: %w", stopErr))
 		}
 	}
-	// Set once a joint reading has shown the arm moving along the trajectory
-	// that the service sent.
-	ranOurs := false
+	var (
+		progress      = armProgress{startAllowance: j.startAllowance}
+		sentUpTo      time.Duration
+		sentAny       bool
+		failedSamples int
+		lastSample    time.Time
+		lastWarn      time.Time
+	)
+	// refusalDeadline is when a refusal of the stream would have arrived by.
+	refusalDeadline := time.Now().Add(streamRefusalWindow)
+	// refusedByArm reports whether the arm ended the stream with a refusal
+	// before refusalDeadline. Call it only after rpcDone is closed.
+	refusedByArm := func() bool {
+		return refused(rpcErr) && rpcEndedAt.Before(refusalDeadline)
+	}
 	defer func() {
 		var busy *armBusyError
+		if err != nil && !errors.As(err, &busy) {
+			select {
+			case <-rpcDone:
+			case <-time.After(time.Until(refusalDeadline)):
+			}
+			select {
+			case <-rpcDone:
+				if refusedByArm() {
+					err = &armBusyError{rpcErr: rpcErr}
+				}
+			default:
+			}
+		}
 		if errors.As(err, &busy) {
 			close(batches)
 			j.awaitCancelled(rpcDone, "streamed move")
@@ -587,7 +623,7 @@ func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 		close(batches)
 		select {
 		case <-rpcDone:
-			if refused(rpcErr, ranOurs) {
+			if refusedByArm() {
 				err = &armBusyError{rpcErr: rpcErr}
 			} else if rpcErr != nil {
 				err = fmt.Errorf("arm did not finish the stream: %w", rpcErr)
@@ -603,20 +639,12 @@ func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 	ticker := time.NewTicker(streamStep)
 	defer ticker.Stop()
 
-	var (
-		progress      = armProgress{startAllowance: j.startAllowance}
-		sentUpTo      time.Duration
-		sentAny       bool
-		failedSamples int
-		lastSample    time.Time
-		lastWarn      time.Time
-	)
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-rpcDone:
-			return endedEarly(rpcErr, ranOurs)
+			return endedEarly(rpcErr, refusedByArm())
 		case sample := <-samples:
 			if !sentAny || sample.at.Before(progress.zero) {
 				continue
@@ -637,7 +665,6 @@ func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 			if off := progress.observe(sample); off > streamOffTrajectoryRads {
 				return fmt.Errorf("arm is %.1f deg away from the trajectory", utils.RadToDeg(off))
 			}
-			ranOurs = ranOurs || progress.started
 			if lag := progress.lag(); lag > j.streamMaxLag {
 				return fmt.Errorf("arm is %d ms behind the trajectory; is it running below full speed?",
 					lag.Milliseconds())
@@ -684,7 +711,7 @@ func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 			select {
 			case batches <- batch:
 			case <-rpcDone:
-				return endedEarly(rpcErr, ranOurs)
+				return endedEarly(rpcErr, refusedByArm())
 			case <-ctx.Done():
 				return ctx.Err()
 			}
@@ -692,6 +719,7 @@ func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 				sentAny = true
 				lastSample = time.Now()
 				progress.start(lastSample)
+				refusalDeadline = lastSample.Add(streamRefusalWindow)
 			}
 			progress.add(batch)
 		}
@@ -749,15 +777,14 @@ func (e *armBusyError) Unwrap() error { return e.rpcErr }
 // module (raised upstream: pending).
 const actuationInProgress = "an actuation is already in progress"
 
-// refused reports whether the arm ended the stream because another client's
-// move was running, before any joint reading showed the arm running the
-// stream. The move that a stop would end is then the other client's.
-func refused(rpcErr error, ranOurs bool) bool {
-	return !ranOurs && rpcErr != nil && strings.Contains(rpcErr.Error(), actuationInProgress)
+// refused reports whether the error says that the arm refused a move because
+// another client's move was running.
+func refused(rpcErr error) bool {
+	return rpcErr != nil && strings.Contains(rpcErr.Error(), actuationInProgress)
 }
 
-func endedEarly(rpcErr error, ranOurs bool) error {
-	if refused(rpcErr, ranOurs) {
+func endedEarly(rpcErr error, refusedByArm bool) error {
+	if refusedByArm {
 		return &armBusyError{rpcErr: rpcErr}
 	}
 	return &armEndedError{rpcErr: rpcErr}
