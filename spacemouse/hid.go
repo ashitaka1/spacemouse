@@ -3,6 +3,7 @@ package spacemouse
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -54,13 +55,40 @@ var hidOpen = func(vid, pid uint16, serial, path string) (hidHandle, error) {
 	if err := hid.Init(); err != nil {
 		return nil, err
 	}
-	if path != "" {
-		return hid.OpenPath(path)
+	if path == "" {
+		var infos []hid.DeviceInfo
+		if err := hid.Enumerate(vid, pid, func(info *hid.DeviceInfo) error {
+			infos = append(infos, *info)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		var err error
+		if path, err = multiAxisPath(infos, vid, pid, serial); err != nil {
+			return nil, err
+		}
 	}
-	if serial == "" {
-		return hid.OpenFirst(vid, pid)
+	return hid.OpenPath(path)
+}
+
+// multiAxisPath returns the path of the first Multi-axis Controller interface
+// among infos with the given serial, or with any serial when serial is empty.
+// The path is looked up at each open because the OS numbers the device's
+// paths, such as /dev/hidraw0, again when the device or the host restarts.
+func multiAxisPath(infos []hid.DeviceInfo, vid, pid uint16, serial string) (string, error) {
+	for _, info := range infos {
+		if info.UsagePage != usagePageGenericDesktop || info.Usage != usageMultiAxisCtrl {
+			continue
+		}
+		if serial != "" && info.SerialNbr != serial {
+			continue
+		}
+		return info.Path, nil
 	}
-	return hid.Open(vid, pid, serial)
+	if serial != "" {
+		return "", fmt.Errorf("no multi-axis controller with vendor_id=%04x product_id=%04x serial=%q is connected", vid, pid, serial)
+	}
+	return "", fmt.Errorf("no multi-axis controller with vendor_id=%04x product_id=%04x is connected", vid, pid)
 }
 
 // NewReader constructs a Reader for the given device entry. If path is

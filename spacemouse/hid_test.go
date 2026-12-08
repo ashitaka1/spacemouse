@@ -201,3 +201,32 @@ func TestParseHex16(t *testing.T) {
 	_, err = parseHex16("1ffff")
 	test.That(t, err, test.ShouldNotBeNil)
 }
+
+func TestMultiAxisPath_PicksTheMultiAxisInterface(t *testing.T) {
+	infos := []hid.DeviceInfo{
+		{Path: "/dev/hidraw3", UsagePage: 0x01, Usage: 0x06},
+		{Path: "/dev/hidraw4", UsagePage: 0x01, Usage: 0x02},
+		{Path: "/dev/hidraw5", UsagePage: 0x01, Usage: 0x08},
+	}
+	path, err := multiAxisPath(infos, 0x256f, 0xc652, "")
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, path, test.ShouldEqual, "/dev/hidraw5")
+}
+
+func TestMultiAxisPath_MatchesTheSerial(t *testing.T) {
+	infos := []hid.DeviceInfo{
+		{Path: "/dev/hidraw0", SerialNbr: "A", UsagePage: 0x01, Usage: 0x08},
+		{Path: "/dev/hidraw1", SerialNbr: "B", UsagePage: 0x01, Usage: 0x08},
+	}
+	path, err := multiAxisPath(infos, 0x256f, 0xc63a, "B")
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, path, test.ShouldEqual, "/dev/hidraw1")
+}
+
+func TestMultiAxisPath_FailsWhenNoMultiAxisInterfaceIsConnected(t *testing.T) {
+	infos := []hid.DeviceInfo{{Path: "/dev/hidraw0", SerialNbr: "A", UsagePage: 0x01, Usage: 0x08}}
+	_, err := multiAxisPath(nil, 0x256f, 0xc63a, "")
+	test.That(t, err, test.ShouldNotBeNil)
+	_, err = multiAxisPath(infos, 0x256f, 0xc63a, "B")
+	test.That(t, err, test.ShouldNotBeNil)
+}
