@@ -74,6 +74,9 @@ type Config struct {
 	StreamedRunwayMs               *float64 `json:"streamed_runway_ms,omitempty"`
 	StreamedMaxLagMs               *float64 `json:"streamed_max_lag_ms,omitempty"`
 	StreamedCollisionCheck         *bool    `json:"streamed_collision_check,omitempty"`
+	StreamedCollisionMarginMM      *float64 `json:"streamed_collision_margin_mm,omitempty"`
+	StreamedAllowEmptyWorld        *bool    `json:"streamed_allow_empty_world,omitempty"`
+	StreamedStartAllowanceMs       *float64 `json:"streamed_start_allowance_ms,omitempty"`
 	// InputTimeoutMs is how long the streamed path keeps acting on the axis
 	// values after the last axis event. Zero turns the timeout off.
 	InputTimeoutMs *float64 `json:"input_timeout_ms,omitempty"`
@@ -91,6 +94,7 @@ func (c *Config) Validate(path string) ([]string, []string, error) {
 		"streamed_max_joint_vel_degs_per_sec":  c.StreamedMaxJointVelDegsPerSec,
 		"streamed_max_joint_acc_degs_per_sec2": c.StreamedMaxJointAccDegsPerSec2,
 		"streamed_max_lag_ms":                  c.StreamedMaxLagMs,
+		"streamed_collision_margin_mm":         c.StreamedCollisionMarginMM,
 	} {
 		if value != nil && *value <= 0 {
 			return nil, nil, resource.NewConfigValidationError(path, fmt.Errorf("%s must be positive", name))
@@ -98,6 +102,10 @@ func (c *Config) Validate(path string) ([]string, []string, error) {
 	}
 	if c.InputTimeoutMs != nil && *c.InputTimeoutMs < 0 {
 		return nil, nil, resource.NewConfigValidationError(path, errors.New("input_timeout_ms must not be negative"))
+	}
+	if c.StreamedStartAllowanceMs != nil && *c.StreamedStartAllowanceMs < 0 {
+		return nil, nil, resource.NewConfigValidationError(path,
+			errors.New("streamed_start_allowance_ms must not be negative"))
 	}
 	if c.StreamedRunwayMs != nil && *c.StreamedRunwayMs < minStreamedRunwayMs {
 		return nil, nil, resource.NewConfigValidationError(path,
@@ -173,16 +181,24 @@ type jog struct {
 	session          *streamSession
 	// The frame system that the streamed path checks collisions against, or
 	// nil when the check is off.
-	frameSystem framesystem.Service
-	// inputTimeout and lastInputAt (Unix nanoseconds of the last axis event)
-	// let the streamed path treat an input that has gone quiet as released.
+	frameSystem       framesystem.Service
+	collisionMarginMM float64
+	allowEmptyWorld   bool
+	startAllowance    time.Duration
+	// inputTimeout and lastInputAt let the streamed path treat an axis whose
+	// events have stopped as released. lastInputAt is the time of each axis's
+	// last event, in nanoseconds since epoch on the monotonic clock.
 	inputTimeout time.Duration
-	lastInputAt  atomic.Int64
-	// After a failed streamed move, needNeutral blocks the next one until the
-	// input has returned to neutral, and lastError is reported by status.
-	// Both are guarded by moveMu.
-	needNeutral bool
-	lastError   string
+	epoch        time.Time
+	lastInputAt  [6]atomic.Int64
+	// needNeutral blocks a streamed move until the input has been neutral: at
+	// construction and after start until neutralAfter, and after a failed
+	// move. lastError and collisionGeometries are reported by status. All are
+	// guarded by moveMu.
+	needNeutral         bool
+	neutralAfter        time.Time
+	lastError           string
+	collisionGeometries *geometryCounts
 
 	moveMu       sync.Mutex
 	moving       bool
@@ -247,6 +263,7 @@ func newJog(
 	streamRunwayMs := firstNonNil(cfg.StreamedRunwayMs, defaultStreamedRunwayMs)
 	streamMaxLagMs := firstNonNil(cfg.StreamedMaxLagMs, defaultStreamedMaxLagMs)
 	inputTimeoutMs := firstNonNil(cfg.InputTimeoutMs, defaultInputTimeoutMs)
+	startAllowanceMs := firstNonNil(cfg.StreamedStartAllowanceMs, defaultStreamedStartAllowanceMs)
 	streamed := firstNonNil(cfg.Streamed, false)
 
 	var frameSystem framesystem.Service
@@ -261,30 +278,39 @@ func newJog(
 
 	cancelCtx, cancelFunc := context.WithCancel(context.Background())
 	j := &jog{
-		Named:            conf.ResourceName().AsNamed(),
-		logger:           logger,
-		arm:              armRes,
-		armName:          cfg.ArmName,
-		motionSvc:        motionSvc,
-		kinematic:        kinematic,
-		gripper:          gripperRes,
-		gripperButton:    input.Control(gripperButton),
-		deadband:         firstNonNil(cfg.Deadband, defaultDeadband),
-		transPerSec:      firstNonNil(cfg.TranslationMMPerSec, defaultTranslationMMPerSec),
-		rotPerSec:        firstNonNil(cfg.RotationDegPerSec, defaultRotationDegPerSec),
-		tickInterval:     tickInterval(firstNonNil(cfg.TickHz, defaultTickHz)),
-		maxJointVelRads:  utils.DegToRad(firstNonNil(cfg.MaxJointVelDegsPerSec, defaultMaxJointVelDegsPerSec)),
-		streamed:         streamed,
-		frameSystem:      frameSystem,
-		inputTimeout:     time.Duration(inputTimeoutMs * float64(time.Millisecond)),
-		streamVelMaxRads: utils.DegToRad(streamVelMaxDegs),
-		streamAccMaxRads: utils.DegToRad(streamAccMaxDegs),
-		streamRunway:     time.Duration(streamRunwayMs * float64(time.Millisecond)),
-		streamMaxLag:     time.Duration(streamMaxLagMs * float64(time.Millisecond)),
-		cancelCtx:        cancelCtx,
-		cancelFunc:       cancelFunc,
+		Named:           conf.ResourceName().AsNamed(),
+		logger:          logger,
+		arm:             armRes,
+		armName:         cfg.ArmName,
+		motionSvc:       motionSvc,
+		kinematic:       kinematic,
+		gripper:         gripperRes,
+		gripperButton:   input.Control(gripperButton),
+		deadband:        firstNonNil(cfg.Deadband, defaultDeadband),
+		transPerSec:     firstNonNil(cfg.TranslationMMPerSec, defaultTranslationMMPerSec),
+		rotPerSec:       firstNonNil(cfg.RotationDegPerSec, defaultRotationDegPerSec),
+		tickInterval:    tickInterval(firstNonNil(cfg.TickHz, defaultTickHz)),
+		maxJointVelRads: utils.DegToRad(firstNonNil(cfg.MaxJointVelDegsPerSec, defaultMaxJointVelDegsPerSec)),
+		streamed:        streamed,
+		frameSystem:     frameSystem,
+		inputTimeout:    time.Duration(inputTimeoutMs * float64(time.Millisecond)),
+		epoch:           time.Now(),
+		needNeutral:     streamed,
+		neutralAfter:    time.Now().Add(streamNeutralSettle),
+		startAllowance:  time.Duration(startAllowanceMs * float64(time.Millisecond)),
+		allowEmptyWorld: firstNonNil(cfg.StreamedAllowEmptyWorld, false),
+
+		collisionMarginMM: firstNonNil(cfg.StreamedCollisionMarginMM, defaultStreamedCollisionMarginMM),
+		streamVelMaxRads:  utils.DegToRad(streamVelMaxDegs),
+		streamAccMaxRads:  utils.DegToRad(streamAccMaxDegs),
+		streamRunway:      time.Duration(streamRunwayMs * float64(time.Millisecond)),
+		streamMaxLag:      time.Duration(streamMaxLagMs * float64(time.Millisecond)),
+		cancelCtx:         cancelCtx,
+		cancelFunc:        cancelFunc,
 	}
-	j.engaged.Store(firstNonNil(cfg.AutoStart, true))
+	// A rebuild must not hand the arm back to the input in streamed mode, so
+	// there the service starts only on the start command unless configured.
+	j.engaged.Store(firstNonNil(cfg.AutoStart, !streamed))
 
 	if err := j.subscribe(ctx, inRes); err != nil {
 		cancelFunc()
@@ -398,6 +424,9 @@ func (j *jog) start() {
 	defer j.engageMu.Unlock()
 	j.moveMu.Lock()
 	j.lastError = ""
+	if j.streamed && !j.engaged.Load() {
+		j.needNeutral = true
+	}
 	j.moveMu.Unlock()
 	j.engaged.Store(true)
 }
@@ -433,6 +462,19 @@ func (j *jog) status() map[string]interface{} {
 	j.moveMu.Lock()
 	if j.lastError != "" {
 		status["last_error"] = j.lastError
+	}
+	if j.streamed {
+		switch {
+		case j.frameSystem == nil:
+			status["collision_check"] = "off"
+		case j.collisionGeometries == nil:
+			status["collision_check"] = "no move yet"
+		default:
+			status["collision_check"] = map[string]interface{}{
+				"arm_geometries":   j.collisionGeometries.moving,
+				"fixed_geometries": j.collisionGeometries.fixed,
+			}
+		}
 	}
 	j.moveMu.Unlock()
 	return status

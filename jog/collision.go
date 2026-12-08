@@ -9,8 +9,13 @@ import (
 	"go.viam.com/rdk/spatialmath"
 )
 
-// Distance in millimeters below which two geometries count as colliding.
-const collisionBufferMM = 2.0
+// A pair of geometries that starts a move closer than the margin may not come
+// closer than it started, less this slack in millimeters. Some links of an arm
+// sit a few millimeters apart by design, and their distance varies by a few
+// hundredths of a millimeter as the joint between them turns: on a UR5e, the
+// base and the upper arm are 5.00 to 5.02 mm apart. The slack lets those
+// joints turn.
+const collisionSlackMM = 0.1
 
 // namedGeometry is one geometry in the world frame, named for error messages
 // by its frame and its label or index.
@@ -21,22 +26,33 @@ type namedGeometry struct {
 
 type geometryPair struct{ a, b string }
 
-// collisionChecker reports whether a set of arm joint positions puts the arm,
-// or anything mounted on it, into another geometry of the frame system.
+// collisionChecker reports whether a set of arm joint positions brings the
+// arm, or anything mounted on it, too close to another geometry of the frame
+// system or to another part of the arm.
 //
 // The checker reads the frame system once, when a streamed move starts. For
 // the length of the move it treats every frame that is not the arm or mounted
-// on the arm as standing still. A pair of geometries that already collides at
-// the start is exempt, as it is in RDK's motion planning: neighboring links
-// of an arm overlap by design, and a gripper may start in contact with a
-// table.
+// on the arm as standing still.
+//
+// No pair of geometries may come closer than the margin. A pair that is
+// closer than the margin when the move starts may not come closer than it is
+// then, so an arm that the checker has held at an obstacle cannot approach it
+// further in the next move. Only a pair that intersects when the move starts
+// is exempt, as it is in RDK's motion planning: neighboring links of an arm
+// can overlap by design, and a gripper can start inside a table's geometry.
 type collisionChecker struct {
 	fs      *referenceframe.FrameSystem
 	inputs  referenceframe.FrameSystemInputs
 	armName string
 	moving  map[string]bool
 	fixed   []namedGeometry
-	exempt  map[geometryPair]bool
+	// Geometries on the arm, counted when the move starts.
+	movingCount int
+	marginMM    float64
+	exempt      map[geometryPair]bool
+	// The smallest distance allowed for each pair that started the move
+	// closer than the margin.
+	floorMM map[geometryPair]float64
 }
 
 func newCollisionChecker(
@@ -44,6 +60,7 @@ func newCollisionChecker(
 	fsSvc framesystem.Service,
 	armName string,
 	armJoints []referenceframe.Input,
+	marginMM float64,
 ) (*collisionChecker, error) {
 	cfg, err := fsSvc.FrameSystemConfig(ctx)
 	if err != nil {
@@ -57,7 +74,7 @@ func newCollisionChecker(
 	if err != nil {
 		return nil, fmt.Errorf("read frame system inputs: %w", err)
 	}
-	return buildCollisionChecker(fs, inputs, armName, armJoints)
+	return buildCollisionChecker(fs, inputs, armName, armJoints, marginMM)
 }
 
 func buildCollisionChecker(
@@ -65,17 +82,20 @@ func buildCollisionChecker(
 	inputs referenceframe.FrameSystemInputs,
 	armName string,
 	armJoints []referenceframe.Input,
+	marginMM float64,
 ) (*collisionChecker, error) {
 	armFrame := fs.Frame(armName)
 	if armFrame == nil {
 		return nil, fmt.Errorf("arm %q has no frame in the frame system", armName)
 	}
 	c := &collisionChecker{
-		fs:      fs,
-		inputs:  referenceframe.FrameSystemInputs{},
-		armName: armName,
-		moving:  map[string]bool{},
-		exempt:  map[geometryPair]bool{},
+		fs:       fs,
+		inputs:   referenceframe.FrameSystemInputs{},
+		armName:  armName,
+		moving:   map[string]bool{},
+		marginMM: marginMM,
+		exempt:   map[geometryPair]bool{},
+		floorMM:  map[geometryPair]float64{},
 	}
 	for name, in := range inputs {
 		c.inputs[name] = in
@@ -106,13 +126,18 @@ func buildCollisionChecker(
 	if err != nil {
 		return nil, err
 	}
+	c.movingCount = len(moving)
 	err = c.eachPair(moving, func(a, b namedGeometry) error {
-		hit, _, err := a.geom.CollidesWith(b.geom, collisionBufferMM)
+		distance, err := a.geom.DistanceFrom(b.geom)
 		if err != nil {
-			return err
+			return fmt.Errorf("distance from %s to %s: %w", a.name, b.name, err)
 		}
-		if hit {
-			c.exempt[geometryPair{a.name, b.name}] = true
+		pair := geometryPair{a.name, b.name}
+		switch {
+		case distance < 0:
+			c.exempt[pair] = true
+		case distance < marginMM:
+			c.floorMM[pair] = distance - collisionSlackMM
 		}
 		return nil
 	})
@@ -166,62 +191,38 @@ func (c *collisionChecker) eachPair(moving []namedGeometry, visit func(a, b name
 	return nil
 }
 
-type collisionError struct{ a, b string }
-
-func (e collisionError) Error() string {
-	return fmt.Sprintf("%s would collide with %s", e.a, e.b)
+type collisionError struct {
+	a, b     string
+	distance float64
 }
 
-// check returns an error when moving the arm from the joint positions from to
-// the joint positions to brings a pair of geometries into collision. A pair
-// that collides at to is allowed when the move takes the two apart, so that
-// the arm can always back out.
-func (c *collisionChecker) check(from, to []referenceframe.Input) error {
-	ahead, err := c.geometries(c.moving, to)
+func (e collisionError) Error() string {
+	return fmt.Sprintf("%s would come within %.1f mm of %s", e.a, e.distance, e.b)
+}
+
+// check returns an error when the joint positions bring a pair of geometries
+// closer than the pair is allowed to be.
+func (c *collisionChecker) check(joints []referenceframe.Input) error {
+	moving, err := c.geometries(c.moving, joints)
 	if err != nil {
 		return err
 	}
-	var hits []geometryPair
-	hitGeoms := map[geometryPair][2]spatialmath.Geometry{}
-	err = c.eachPair(ahead, func(a, b namedGeometry) error {
+	return c.eachPair(moving, func(a, b namedGeometry) error {
 		pair := geometryPair{a.name, b.name}
 		if c.exempt[pair] {
 			return nil
 		}
-		hit, _, err := a.geom.CollidesWith(b.geom, collisionBufferMM)
-		if err != nil {
-			return err
+		allowed, startedInside := c.floorMM[pair]
+		if !startedInside {
+			allowed = c.marginMM
 		}
-		if hit {
-			hits = append(hits, pair)
-			hitGeoms[pair] = [2]spatialmath.Geometry{a.geom, b.geom}
+		distance, err := a.geom.DistanceFrom(b.geom)
+		if err != nil {
+			return fmt.Errorf("distance from %s to %s: %w", a.name, b.name, err)
+		}
+		if distance < allowed {
+			return collisionError{a.name, b.name, distance}
 		}
 		return nil
 	})
-	if err != nil || len(hits) == 0 {
-		return err
-	}
-
-	now, err := c.geometries(c.moving, from)
-	if err != nil {
-		return err
-	}
-	byName := map[string]spatialmath.Geometry{}
-	for _, g := range append(now, c.fixed...) {
-		byName[g.name] = g.geom
-	}
-	for _, pair := range hits {
-		before, err := byName[pair.a].DistanceFrom(byName[pair.b])
-		if err != nil {
-			return err
-		}
-		after, err := hitGeoms[pair][0].DistanceFrom(hitGeoms[pair][1])
-		if err != nil {
-			return err
-		}
-		if after <= before {
-			return collisionError(pair)
-		}
-	}
-	return nil
 }

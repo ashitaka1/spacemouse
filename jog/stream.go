@@ -20,6 +20,14 @@ const (
 	defaultStreamedRunwayMs               = 100.0
 	minStreamedRunwayMs                   = 20.0
 	defaultStreamedMaxLagMs               = 200.0
+	defaultStreamedStartAllowanceMs       = 500.0
+	defaultStreamedCollisionMarginMM      = 10.0
+
+	// After construction, how long the input has to stay neutral before a
+	// move can start. It is longer than the interval at which the spacemouse
+	// controller repeats a held axis value, so a deflection that the user
+	// holds through a rebuild of the service shows up within it.
+	streamNeutralSettle = 300 * time.Millisecond
 
 	// Spacing of the trajectory points in time.
 	streamStep     = 10 * time.Millisecond
@@ -29,7 +37,10 @@ const (
 	// velocity cap.
 	streamStopMargin     = 2 * time.Second
 	streamCloseTimeout   = 5 * time.Second
-	streamStopArmTimeout = 10 * time.Second
+	streamStopArmTimeout = 5 * time.Second
+	// How long the service waits for a streamed call or a joint reading to
+	// return after it has cancelled them.
+	streamAbandonTimeout = 2 * time.Second
 	streamWarnInterval   = time.Second
 
 	// How often the service reads the arm's joint positions to find how far
@@ -46,6 +57,9 @@ const (
 	// Points whose distance from a reading differs by less than this count as
 	// equally near, and the latest of them is taken.
 	streamMatchTieRads = 5e-5
+	// A reading this far from the first point shows that the arm has started
+	// on the trajectory. It is above the noise of a joint reading.
+	streamStartedRads = 0.2 * math.Pi / 180
 )
 
 // streamPlanner turns the input controller's axis values into the trajectory
@@ -137,13 +151,14 @@ func (p *streamPlanner) step(vel [6]float64, active bool) arm.TrajectoryPoint {
 // leads into a collision: at the joint positions that the step reaches, or at
 // the joint positions where the arm comes to rest if it brakes from there.
 // The second check is what lets a later step still brake in time. Each step
-// checks two joint configurations and nothing between them, so an obstacle
-// thinner than the distance that the arm covers in one step can be missed.
+// checks two joint configurations and nothing between them. The checker's
+// margin on both sides of an obstacle is what keeps a thin obstacle from
+// falling between the configurations of consecutive steps.
 func (p *streamPlanner) wouldCollide(want []float64) error {
 	h := streamStep.Seconds()
 	trial := p.follower.clone()
 	trial.step(want, h)
-	if err := p.checker.check(p.follower.pos, trial.pos); err != nil {
+	if err := p.checker.check(trial.pos); err != nil {
 		return err
 	}
 	fastest := 0.0
@@ -160,7 +175,7 @@ func (p *streamPlanner) wouldCollide(want []float64) error {
 	for i := range rest {
 		rest[i] = trial.pos[i] + trial.vel[i]*brakeTime/2
 	}
-	return p.checker.check(p.follower.pos, rest)
+	return p.checker.check(rest)
 }
 
 // jointVelocities returns the joint velocities that move the arm's end by one
@@ -221,16 +236,15 @@ type streamSession struct {
 }
 
 // streamedVelocities returns the axis values that the streamed path acts on.
-// An axis inside the deadband counts as zero. All axes count as zero when no
-// axis event has arrived for inputTimeout, because the input controller, or
-// the connection to it, may have stopped while an axis was deflected.
+// An axis inside the deadband counts as zero. So does an axis whose last
+// event is older than inputTimeout, because the input controller, or the
+// connection to it, may have stopped while the axis was deflected.
 func (j *jog) streamedVelocities() [6]float64 {
-	if j.inputTimeout > 0 && time.Since(time.Unix(0, j.lastInputAt.Load())) > j.inputTimeout {
-		return [6]float64{}
-	}
 	vel := j.currentVelocities()
+	now := time.Since(j.epoch)
 	for i, v := range vel {
-		if math.Abs(v) <= j.deadband {
+		stale := j.inputTimeout > 0 && now-time.Duration(j.lastInputAt[i].Load()) > j.inputTimeout
+		if stale || math.Abs(v) <= j.deadband {
 			vel[i] = 0
 		}
 	}
@@ -239,12 +253,12 @@ func (j *jog) streamedVelocities() [6]float64 {
 
 // tickStreamed starts a streamed move when the input is deflected and none is
 // running. The session's own goroutine follows the input from there. After a
-// failed move, no move starts until every axis has been back inside the
-// deadband.
+// failed move, after construction and after the start command, no move starts
+// until every axis has been inside the deadband.
 func (j *jog) tickStreamed() {
 	neutral := !j.anyAxisAboveDeadband(j.currentVelocities())
 	j.moveMu.Lock()
-	if neutral {
+	if neutral && !time.Now().Before(j.neutralAfter) {
 		j.needNeutral = false
 	}
 	blocked := j.session != nil || j.needNeutral || time.Now().Before(j.errorUntil)
@@ -316,12 +330,43 @@ func (j *jog) newSessionPlanner(ctx context.Context) (*streamPlanner, error) {
 		return nil, err
 	}
 	if j.frameSystem != nil {
-		p.checker, err = newCollisionChecker(cmdCtx, j.frameSystem, j.armName, seed)
+		p.checker, err = newCollisionChecker(cmdCtx, j.frameSystem, j.armName, seed, j.collisionMarginMM)
 		if err != nil {
 			return nil, fmt.Errorf("set up the collision check: %w", err)
 		}
+		if err := j.noteCollisionGeometries(ctx, p.checker); err != nil {
+			return nil, err
+		}
 	}
 	return p, nil
+}
+
+// geometryCounts is how many geometries the collision check of a move found
+// on the arm and standing still.
+type geometryCounts struct{ moving, fixed int }
+
+// noteCollisionGeometries records what the collision check of a new move
+// sees, logs it when it differs from the move before, and returns an error
+// when the check has nothing to check.
+func (j *jog) noteCollisionGeometries(ctx context.Context, c *collisionChecker) error {
+	counts := geometryCounts{moving: c.movingCount, fixed: len(c.fixed)}
+	j.moveMu.Lock()
+	changed := j.collisionGeometries == nil || *j.collisionGeometries != counts
+	j.collisionGeometries = &counts
+	j.moveMu.Unlock()
+	if changed {
+		j.logger.CInfow(ctx, "collision check read the frame system",
+			"arm_geometries", counts.moving, "fixed_geometries", counts.fixed)
+	}
+	if counts.moving == 0 {
+		return errors.New("the collision check found no geometry on the arm or mounted on it in the frame system; " +
+			"give the arm a frame and a kinematics model with geometry, or set streamed_collision_check to false")
+	}
+	if counts.fixed == 0 && !j.allowEmptyWorld {
+		return errors.New("the collision check found no geometry in the frame system beside the arm's; " +
+			"add the obstacles to the machine's config, or set streamed_allow_empty_world to true")
+	}
+	return nil
 }
 
 // jointSample is one reading of the arm's joint positions, or the error that
@@ -370,6 +415,14 @@ type armProgress struct {
 	// The trajectory time of points[0], and when the arm was read there.
 	reached   time.Duration
 	reachedAt time.Time
+
+	// The arm may take up to startAllowance to start on the trajectory
+	// without that time counting as lag. started is set by the first reading
+	// away from the first point, and startDelay is how late the arm was then.
+	startAllowance time.Duration
+	first          []referenceframe.Input
+	started        bool
+	startDelay     time.Duration
 }
 
 func (a *armProgress) start(now time.Time) {
@@ -377,6 +430,9 @@ func (a *armProgress) start(now time.Time) {
 }
 
 func (a *armProgress) add(batch []arm.TrajectoryPoint) {
+	if a.first == nil {
+		a.first = batch[0].Positions
+	}
 	a.points = append(a.points, batch...)
 }
 
@@ -386,10 +442,20 @@ func (a *armProgress) estimate(now time.Time) time.Duration {
 	return min(now.Sub(a.zero), a.reached+now.Sub(a.reachedAt))
 }
 
-// lag returns how far the arm was behind the trajectory's clock at the time
-// of the last reading.
-func (a *armProgress) lag() time.Duration {
+// behind returns how far the arm was behind the trajectory's clock at the time
+// of the last reading, counted from when the first point was sent.
+func (a *armProgress) behind() time.Duration {
 	return a.reachedAt.Sub(a.zero) - a.reached
+}
+
+// lag returns behind less the time that the arm took to start. Until the arm
+// has started, the whole start allowance is deducted, so an arm that never
+// starts is behind by more than any bound once the allowance has passed.
+func (a *armProgress) lag() time.Duration {
+	if !a.started {
+		return a.behind() - a.startAllowance
+	}
+	return a.behind() - a.startDelay
 }
 
 // observe moves the estimate to the point nearest to the reading, among the
@@ -420,6 +486,14 @@ func (a *armProgress) observe(sample jointSample) float64 {
 	}
 	a.points = a.points[at:]
 	a.reached, a.reachedAt = a.points[0].Time, sample.at
+	if !a.started {
+		for i, q := range sample.joints {
+			a.started = a.started || math.Abs(q-a.first[i]) > streamStartedRads
+		}
+		if a.started {
+			a.startDelay = max(0, min(a.behind(), a.startAllowance))
+		}
+	}
 	return dist[at]
 }
 
@@ -453,7 +527,7 @@ func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 	}()
 	defer func() {
 		cancelRPC()
-		<-samplerDone
+		j.awaitCancelled(samplerDone, "joint reading")
 	}()
 	batches := make(chan []arm.TrajectoryPoint)
 	responses := make(chan arm.Response)
@@ -469,28 +543,34 @@ func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 		}
 	}()
 
-	defer func() {
-		if err != nil {
-			cancelRPC()
-		}
-		close(batches)
-		select {
-		case <-rpcDone:
-			if err == nil && rpcErr != nil {
-				err = fmt.Errorf("arm did not finish the stream: %w", rpcErr)
-			}
-		case <-time.After(streamCloseTimeout):
-			cancelRPC()
-			<-rpcDone
-			err = errors.Join(err, errors.New("arm did not report the end of the stream"))
-		}
-		if err == nil {
-			return
-		}
+	// stopArm runs before any wait on the streamed call, so that a call that
+	// does not return cannot delay the stop.
+	stopArm := func() {
+		cancelRPC()
 		stopCtx, cancelStop := context.WithTimeout(context.WithoutCancel(ctx), streamStopArmTimeout)
 		defer cancelStop()
 		if stopErr := j.arm.Stop(stopCtx, nil); stopErr != nil {
 			err = errors.Join(err, fmt.Errorf("stop arm: %w", stopErr))
+		}
+	}
+	defer func() {
+		if err != nil {
+			stopArm()
+			close(batches)
+			j.awaitCancelled(rpcDone, "streamed move")
+			return
+		}
+		close(batches)
+		select {
+		case <-rpcDone:
+			if rpcErr != nil {
+				err = fmt.Errorf("arm did not finish the stream: %w", rpcErr)
+				stopArm()
+			}
+		case <-time.After(streamCloseTimeout):
+			err = errors.New("arm did not report the end of the stream")
+			stopArm()
+			j.awaitCancelled(rpcDone, "streamed move")
 		}
 	}()
 
@@ -498,7 +578,7 @@ func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 	defer ticker.Stop()
 
 	var (
-		progress      armProgress
+		progress      = armProgress{startAllowance: j.startAllowance}
 		sentUpTo      time.Duration
 		sentAny       bool
 		failedSamples int
@@ -594,6 +674,17 @@ func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 	}
 }
 
+// awaitCancelled waits for a call that the service has cancelled to return.
+// It gives up after streamAbandonTimeout, so that a call that ignores the
+// cancellation cannot hold up a stop.
+func (j *jog) awaitCancelled(done <-chan struct{}, what string) {
+	select {
+	case <-done:
+	case <-time.After(streamAbandonTimeout):
+		j.logger.CWarnf(j.cancelCtx, "the arm's %s did not return after it was cancelled", what)
+	}
+}
+
 // streamStopTimeout is the time the arm needs to brake from the velocity cap,
 // with a margin.
 func (j *jog) streamStopTimeout() time.Duration {
@@ -626,5 +717,9 @@ func (j *jog) stopStream(ctx context.Context) {
 		j.logger.CWarn(ctx, "streamed move did not come to rest in time; stopping the arm")
 	}
 	s.cancel()
-	<-s.done
+	select {
+	case <-s.done:
+	case <-time.After(streamStopArmTimeout + 3*streamAbandonTimeout):
+		j.logger.CWarn(ctx, "streamed move did not end after it was cancelled")
+	}
 }

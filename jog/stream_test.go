@@ -529,10 +529,15 @@ func streamedJog(t *testing.T, mutate func(*Config)) (*jog, *streamArm, *fakeInp
 	// The tests fire an axis event once and hold it, so the input timeout is
 	// off unless a test turns it on.
 	slow, on, never := 0.001, true, 0.0
-	cfg := &Config{ArmName: "arm", InputName: "sm", TickHz: &slow, Streamed: &on, InputTimeoutMs: &never}
+	cfg := &Config{
+		ArmName: "arm", InputName: "sm", TickHz: &slow, Streamed: &on, AutoStart: &on, InputTimeoutMs: &never,
+	}
 	if mutate != nil {
 		mutate(cfg)
 	}
+	// A tool on the arm and a wall out of reach, so that the collision check
+	// has geometry to check.
+	a.extraParts = toolAndWall(t, model, 2000)
 	fsSvc := inject.NewFrameSystemService("$framesystem")
 	fsSvc.FrameSystemConfigFunc = func(context.Context) (*framesystem.Config, error) {
 		return &framesystem.Config{Parts: append([]*referenceframe.FrameSystemPart{{
@@ -555,6 +560,11 @@ func streamedJog(t *testing.T, mutate func(*Config)) (*jog, *streamArm, *fakeInp
 	test.That(t, err, test.ShouldBeNil)
 	j := res.(*jog)
 	t.Cleanup(func() { test.That(t, j.Close(context.Background()), test.ShouldBeNil) })
+	// The input is neutral, and this tick sees it so.
+	j.moveMu.Lock()
+	j.neutralAfter = time.Time{}
+	j.moveMu.Unlock()
+	j.tick()
 	return j, a, in
 }
 
@@ -673,8 +683,16 @@ func TestStreamed_StopBrakesToRestAndClosesTheStream(t *testing.T) {
 	streams, _, _, _ = a.snapshot()
 	test.That(t, len(streams), test.ShouldEqual, 1)
 
+	// Nor does start move the arm while the deflection is held.
 	_, err = j.DoCommand(context.Background(), map[string]interface{}{"command": "start"})
 	test.That(t, err, test.ShouldBeNil)
+	j.tick()
+	time.Sleep(50 * time.Millisecond)
+	test.That(t, streamCount(a), test.ShouldEqual, 1)
+
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 0)
+	j.tick()
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
 	j.tick()
 	a.waitForStream(t)
 }
@@ -685,14 +703,61 @@ func TestStreamed_AutoStartFalseWaitsForStart(t *testing.T) {
 	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
 	j.tick()
 	time.Sleep(50 * time.Millisecond)
-	streams, _, _, _ := a.snapshot()
-	test.That(t, streams, test.ShouldBeEmpty)
+	test.That(t, streamCount(a), test.ShouldEqual, 0)
 	test.That(t, j.status()["running"], test.ShouldEqual, false)
 
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 0)
 	_, err := j.DoCommand(context.Background(), map[string]interface{}{"command": "start"})
 	test.That(t, err, test.ShouldBeNil)
 	j.tick()
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
 	a.waitForStream(t)
+}
+
+func TestStreamed_DoesNotStartItselfUnlessConfigured(t *testing.T) {
+	j, _, _ := streamedJog(t, func(c *Config) { c.AutoStart = nil })
+	test.That(t, j.status()["running"], test.ShouldEqual, false)
+}
+
+func TestStreamed_DeflectionHeldThroughConstructionMovesNothing(t *testing.T) {
+	j, a, in := streamedJog(t, nil)
+	// As at construction: the service has not yet seen the input neutral.
+	j.moveMu.Lock()
+	j.needNeutral = true
+	j.neutralAfter = time.Now().Add(streamNeutralSettle)
+	j.moveMu.Unlock()
+
+	// The service has seen no event yet, so the input looks neutral. A held
+	// deflection shows up with the controller's next repeat.
+	j.tick()
+	time.Sleep(100 * time.Millisecond)
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	time.Sleep(streamNeutralSettle)
+	j.tick()
+	time.Sleep(50 * time.Millisecond)
+	test.That(t, streamCount(a), test.ShouldEqual, 0)
+
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 0)
+	j.tick()
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+}
+
+func TestStreamed_NoMoveStartsRightAfterConstruction(t *testing.T) {
+	j, a, in := streamedJog(t, nil)
+	j.moveMu.Lock()
+	j.needNeutral = true
+	j.neutralAfter = time.Now().Add(streamNeutralSettle)
+	j.moveMu.Unlock()
+
+	j.tick()
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	time.Sleep(50 * time.Millisecond)
+	test.That(t, streamCount(a), test.ShouldEqual, 0)
 }
 
 func TestStreamed_InputDisconnectBrakesToRestAndClosesTheStream(t *testing.T) {
@@ -1213,6 +1278,16 @@ func TestConfigValidate_StreamedAttributes(t *testing.T) {
 	test.That(t, err, test.ShouldNotBeNil)
 
 	c = base()
+	c.StreamedCollisionMarginMM = &zero
+	_, _, err = c.Validate("/foo")
+	test.That(t, err, test.ShouldNotBeNil)
+
+	c = base()
+	c.StreamedStartAllowanceMs = &negative
+	_, _, err = c.Validate("/foo")
+	test.That(t, err, test.ShouldNotBeNil)
+
+	c = base()
 	c.InputTimeoutMs = &negative
 	_, _, err = c.Validate("/foo")
 	test.That(t, err, test.ShouldNotBeNil)
@@ -1294,4 +1369,257 @@ func TestPlanner_UR5eJogsFromTheWristSingularityWithinTheCaps(t *testing.T) {
 		trans, _ := tcpSpeeds(t, m, points)
 		test.That(t, maxOf(trans), test.ShouldBeLessThanOrEqualTo, 100*1.02)
 	}
+}
+
+func TestStreamed_StatusReportsWhatTheCollisionCheckSees(t *testing.T) {
+	j, a, in := streamedJog(t, nil)
+	test.That(t, j.status()["collision_check"], test.ShouldEqual, "no move yet")
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	test.That(t, j.status()["collision_check"], test.ShouldResemble,
+		map[string]interface{}{"arm_geometries": 1, "fixed_geometries": 1})
+
+	off := false
+	j, _, _ = streamedJog(t, func(c *Config) { c.StreamedCollisionCheck = &off })
+	test.That(t, j.status()["collision_check"], test.ShouldEqual, "off")
+}
+
+func TestStreamed_CollisionCheckWithNothingToCheckStartsNoMove(t *testing.T) {
+	tool := func(t *testing.T, m referenceframe.Model) []*referenceframe.FrameSystemPart {
+		return toolAndWall(t, m, 2000)[:1]
+	}
+	wall := func(t *testing.T, m referenceframe.Model) []*referenceframe.FrameSystemPart {
+		return toolAndWall(t, m, 2000)[1:]
+	}
+	for name, tc := range map[string]struct {
+		parts      func(*testing.T, referenceframe.Model) []*referenceframe.FrameSystemPart
+		allowEmpty bool
+		wantErr    string
+	}{
+		"no geometry on the arm":              {parts: wall, wantErr: "no geometry on the arm"},
+		"no geometry on the arm, allowed":     {parts: wall, allowEmpty: true, wantErr: "no geometry on the arm"},
+		"no geometry beside the arm":          {parts: tool, wantErr: "no geometry in the frame system beside the arm's"},
+		"no geometry beside the arm, allowed": {parts: tool, allowEmpty: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			j, a, in := streamedJog(t, func(c *Config) { c.StreamedAllowEmptyWorld = &tc.allowEmpty })
+			a.extraParts = tc.parts(t, j.kinematic)
+			in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+			j.tick()
+			if tc.wantErr == "" {
+				a.waitForStream(t)
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+			test.That(t, streamCount(a), test.ShouldEqual, 0)
+			test.That(t, j.status()["last_error"], test.ShouldContainSubstring, tc.wantErr)
+		})
+	}
+}
+
+func TestStreamed_AxisWhoseEventsStopCountsAsReleasedOnItsOwn(t *testing.T) {
+	j, a, in := streamedJog(t, func(c *Config) {
+		timeout, speed := 150.0, testTransPerSec
+		c.InputTimeoutMs = &timeout
+		c.TranslationMMPerSec = &speed
+	})
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	// The Y axis sends one event and no more, while X keeps repeating.
+	in.fire(input.AbsoluteY, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	for range 30 {
+		time.Sleep(50 * time.Millisecond)
+		in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	}
+	test.That(t, j.sessionRunning(), test.ShouldBeTrue)
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 0)
+	waitForNoSession(t, j)
+
+	streams, _, _, faults := a.snapshot()
+	test.That(t, faults, test.ShouldBeEmpty)
+	moved := fk(t, j.kinematic, streams[0][len(streams[0])-1].Positions).Point().Sub(fk(t, j.kinematic, sixJointHome).Point())
+	// Y moved for the timeout and the braking after it, X for the whole jog.
+	test.That(t, moved.X, test.ShouldBeGreaterThan, 60)
+	test.That(t, math.Abs(moved.Y), test.ShouldBeLessThan, 25)
+}
+
+func TestStreamed_StopsTheArmWithoutWaitingForAStreamedCallThatHangs(t *testing.T) {
+	j, a, in := streamedJog(t, nil)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	stream := a.MoveThroughJointPositionsStreamedFunc
+	a.MoveThroughJointPositionsStreamedFunc = func(
+		ctx context.Context, batches <-chan []arm.TrajectoryPoint, responses chan<- arm.Response, extra map[string]interface{},
+	) error {
+		err := stream(ctx, batches, responses, extra)
+		<-release
+		return err
+	}
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	time.Sleep(200 * time.Millisecond)
+
+	a.mu.Lock()
+	a.readErr = errors.New("arm is not answering")
+	a.mu.Unlock()
+	began := time.Now()
+	for {
+		if _, _, stops, _ := a.snapshot(); stops == 1 {
+			break
+		}
+		if time.Since(began) > time.Second {
+			t.Fatal("the arm was not stopped while the streamed call hung")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// The stop command and the move both end, though the call never returns.
+	stopped := make(chan struct{})
+	go func() {
+		_, _ = j.DoCommand(context.Background(), map[string]interface{}{"command": "stop"})
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(streamAbandonTimeout + 2*time.Second):
+		t.Fatal("the stop command did not return")
+	}
+	test.That(t, j.sessionRunning(), test.ShouldBeFalse)
+}
+
+// delayFirstBatch makes the arm receive the first batch of each stream late,
+// as an arm does that takes time to start on a trajectory.
+func delayFirstBatch(a *streamArm, delay time.Duration) {
+	stream := a.MoveThroughJointPositionsStreamedFunc
+	a.MoveThroughJointPositionsStreamedFunc = func(
+		ctx context.Context, batches <-chan []arm.TrajectoryPoint, responses chan<- arm.Response, extra map[string]interface{},
+	) error {
+		queued := make(chan []arm.TrajectoryPoint, 10000)
+		late := make(chan []arm.TrajectoryPoint)
+		go func() {
+			defer close(queued)
+			for {
+				select {
+				case batch, ok := <-batches:
+					if !ok {
+						return
+					}
+					queued <- batch
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+		go func() {
+			defer close(late)
+			first := true
+			for batch := range queued {
+				if first {
+					first = false
+					select {
+					case <-time.After(delay):
+					case <-ctx.Done():
+						return
+					}
+				}
+				select {
+				case late <- batch:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+		return stream(ctx, late, responses, extra)
+	}
+}
+
+func TestStreamed_SlowStartIsNotTakenForASlowArm(t *testing.T) {
+	// The arm starts 250 ms late, more than streamed_max_lag_ms, and then
+	// runs at full speed.
+	j, a, in := streamedJog(t, nil)
+	delayFirstBatch(a, 250*time.Millisecond)
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	time.Sleep(2 * time.Second)
+	test.That(t, j.sessionRunning(), test.ShouldBeTrue)
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 0)
+	waitForNoSession(t, j)
+
+	_, closed, stops, faults := a.snapshot()
+	test.That(t, faults, test.ShouldBeEmpty)
+	test.That(t, closed, test.ShouldEqual, 1)
+	test.That(t, stops, test.ShouldEqual, 0)
+	// The arm did not build up a backlog while it was late.
+	a.mu.Lock()
+	queued := a.maxQueued
+	a.mu.Unlock()
+	test.That(t, queued, test.ShouldBeLessThan, 250*time.Millisecond)
+}
+
+func TestStreamed_SlowStartFollowedByASlowArmEndsTheMove(t *testing.T) {
+	j, a, in := streamedJog(t, nil)
+	a.speed = 0.5
+	delayFirstBatch(a, 250*time.Millisecond)
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	began := time.Now()
+	waitForNoSession(t, j)
+	test.That(t, time.Since(began), test.ShouldBeLessThan, 1500*time.Millisecond)
+	test.That(t, j.status()["last_error"], test.ShouldContainSubstring, "behind the trajectory")
+}
+
+func TestStreamed_ArmThatNeverStartsEndsTheMove(t *testing.T) {
+	j, a, in := streamedJog(t, nil)
+	a.speed = 0.0001
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	began := time.Now()
+	waitForNoSession(t, j)
+	// The start allowance, the lag bound, and one reading.
+	test.That(t, time.Since(began), test.ShouldBeLessThan, 1100*time.Millisecond)
+	_, _, stops, _ := a.snapshot()
+	test.That(t, stops, test.ShouldEqual, 1)
+	test.That(t, j.status()["last_error"], test.ShouldContainSubstring, "behind the trajectory")
+}
+
+func TestArmProgress_TimeToStartDoesNotCountAsLag(t *testing.T) {
+	zero := time.Now()
+	p := armProgress{startAllowance: 500 * time.Millisecond}
+	p.start(zero)
+	p.add(rampPoints(0, 200))
+	reading := func(at time.Duration, q0 float64) jointSample {
+		return jointSample{at: zero.Add(at), joints: []referenceframe.Input{q0, -1}}
+	}
+
+	// The arm has not left the first point after 300 ms.
+	p.observe(reading(300*time.Millisecond, 0))
+	test.That(t, p.started, test.ShouldBeFalse)
+	test.That(t, p.lag(), test.ShouldBeLessThan, time.Duration(0))
+
+	// It is then seen on its way, 300 ms late, and keeps pace from there.
+	p.observe(reading(350*time.Millisecond, 0.05))
+	test.That(t, p.started, test.ShouldBeTrue)
+	test.That(t, p.startDelay, test.ShouldEqual, 300*time.Millisecond)
+	test.That(t, p.lag(), test.ShouldEqual, time.Duration(0))
+	p.observe(reading(400*time.Millisecond, 0.10))
+	test.That(t, p.lag(), test.ShouldEqual, time.Duration(0))
+
+	// Falling behind after the start counts in full.
+	p.observe(reading(600*time.Millisecond, 0.20))
+	test.That(t, p.lag(), test.ShouldEqual, 100*time.Millisecond)
+}
+
+func TestArmProgress_AnArmThatDoesNotStartLagsOnceTheAllowanceHasPassed(t *testing.T) {
+	zero := time.Now()
+	p := armProgress{startAllowance: 500 * time.Millisecond}
+	p.start(zero)
+	p.add(rampPoints(0, 200))
+	p.observe(jointSample{at: zero.Add(800 * time.Millisecond), joints: []referenceframe.Input{0, -1}})
+	test.That(t, p.lag(), test.ShouldEqual, 300*time.Millisecond)
 }

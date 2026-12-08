@@ -27,7 +27,7 @@ func (j *jog) subscribe(ctx context.Context, ctrl input.Controller) error {
 			j.velMu.Lock()
 			j.velocities[idx] = ev.Value
 			j.velMu.Unlock()
-			j.lastInputAt.Store(time.Now().UnixNano())
+			j.lastInputAt[idx].Store(int64(time.Since(j.epoch)))
 		}
 		err := ctrl.RegisterControlCallback(ctx, control,
 			[]input.EventType{input.PositionChangeAbs}, cb, nil)
