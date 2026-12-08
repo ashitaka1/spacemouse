@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"math/rand"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
+	"go.viam.com/rdk/robot/framesystem"
 	"go.viam.com/rdk/services/generic"
 	"go.viam.com/rdk/services/motion"
 	"go.viam.com/rdk/spatialmath"
@@ -348,8 +350,14 @@ type streamArm struct {
 	stops   int
 	failAt  int
 	// Share of real time at which the arm executes a trajectory.
-	speed    float64
-	onStream chan struct{}
+	speed float64
+	// The most trajectory time that the arm has held unexecuted.
+	maxQueued time.Duration
+	// When set, reading the joint positions fails.
+	readErr error
+	// Frame system parts beside the arm's own.
+	extraParts []*referenceframe.FrameSystemPart
+	onStream   chan struct{}
 }
 
 func newStreamArm(model referenceframe.Model) *streamArm {
@@ -363,6 +371,9 @@ func newStreamArm(model referenceframe.Model) *streamArm {
 	a.JointPositionsFunc = func(context.Context, map[string]interface{}) ([]referenceframe.Input, error) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
+		if a.readErr != nil {
+			return nil, a.readErr
+		}
 		return a.jointsNow(), nil
 	}
 	a.StopFunc = func(context.Context, map[string]interface{}) error {
@@ -462,6 +473,8 @@ func (a *streamArm) runStream(
 				a.started = started
 			}
 			a.streams[index] = append(a.streams[index], batch...)
+			executed := time.Duration(float64(time.Since(started)) * a.speed)
+			a.maxQueued = max(a.maxQueued, batch[len(batch)-1].Time-executed)
 			received := len(a.streams[index])
 			failAt := a.failAt
 			a.mu.Unlock()
@@ -513,15 +526,29 @@ func streamedJog(t *testing.T, mutate func(*Config)) (*jog, *streamArm, *fakeInp
 		t.Error("the streamed path sent a command to the motion service")
 		return nil, nil
 	}
-	slow, on := 0.001, true
-	cfg := &Config{ArmName: "arm", InputName: "sm", TickHz: &slow, Streamed: &on}
+	// The tests fire an axis event once and hold it, so the input timeout is
+	// off unless a test turns it on.
+	slow, on, never := 0.001, true, 0.0
+	cfg := &Config{ArmName: "arm", InputName: "sm", TickHz: &slow, Streamed: &on, InputTimeoutMs: &never}
 	if mutate != nil {
 		mutate(cfg)
 	}
+	fsSvc := inject.NewFrameSystemService("$framesystem")
+	fsSvc.FrameSystemConfigFunc = func(context.Context) (*framesystem.Config, error) {
+		return &framesystem.Config{Parts: append([]*referenceframe.FrameSystemPart{{
+			FrameConfig: referenceframe.NewLinkInFrame(referenceframe.World, spatialmath.NewZeroPose(), "arm", nil),
+			ModelFrame:  model,
+		}}, a.extraParts...)}, nil
+	}
+	fsSvc.CurrentInputsFunc = func(ctx context.Context) (referenceframe.FrameSystemInputs, error) {
+		joints, err := a.JointPositions(ctx, nil)
+		return referenceframe.FrameSystemInputs{"arm": joints}, err
+	}
 	deps := resource.Dependencies{
-		arm.Named("arm"):       a,
-		input.Named("sm"):      in,
-		motion.Named("motion"): ms,
+		arm.Named("arm"):              a,
+		input.Named("sm"):             in,
+		motion.Named("motion"):        ms,
+		framesystem.PublicServiceName: fsSvc,
 	}
 	conf := resource.Config{Name: "jog", API: generic.API, Model: Model, ConvertedAttributes: cfg}
 	res, err := newJog(context.Background(), deps, conf, logging.NewTestLogger(t))
@@ -684,7 +711,19 @@ func TestStreamed_InputDisconnectBrakesToRestAndClosesTheStream(t *testing.T) {
 	assertCleanStream(t, streams[0])
 }
 
-func TestStreamed_ArmFaultStopsTheArmAndBacksOff(t *testing.T) {
+// endCooldown ends the pause that follows a failed move.
+func endCooldown(j *jog) {
+	j.moveMu.Lock()
+	j.errorUntil = time.Time{}
+	j.moveMu.Unlock()
+}
+
+func streamCount(a *streamArm) int {
+	streams, _, _, _ := a.snapshot()
+	return len(streams)
+}
+
+func TestStreamed_ArmFaultStopsTheArmAndTheService(t *testing.T) {
 	j, a, in := streamedJog(t, nil)
 	a.failAt = 20
 	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
@@ -695,12 +734,334 @@ func TestStreamed_ArmFaultStopsTheArmAndBacksOff(t *testing.T) {
 	_, closed, stops, _ := a.snapshot()
 	test.That(t, closed, test.ShouldEqual, 0)
 	test.That(t, stops, test.ShouldEqual, 1)
+	status := j.status()
+	test.That(t, status["running"], test.ShouldEqual, false)
+	test.That(t, status["last_error"], test.ShouldContainSubstring, "injected arm fault")
 
-	// The deflection is still held; the next tick is inside the cooldown.
+	// The deflection is still held. Neither the end of the cooldown nor the
+	// start command moves the arm while it is.
+	a.failAt = 0
+	endCooldown(j)
+	j.tick()
+	_, err := j.DoCommand(context.Background(), map[string]interface{}{"command": "start"})
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, j.status()["last_error"], test.ShouldBeNil)
 	j.tick()
 	time.Sleep(50 * time.Millisecond)
-	streams, _, _, _ := a.snapshot()
-	test.That(t, len(streams), test.ShouldEqual, 1)
+	test.That(t, streamCount(a), test.ShouldEqual, 1)
+
+	// Back to neutral, then deflected again: the arm moves.
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 0)
+	j.tick()
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+}
+
+func TestStreamed_NeutralInputAloneDoesNotRestartAfterAFault(t *testing.T) {
+	j, a, in := streamedJog(t, nil)
+	a.failAt = 20
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	waitForNoSession(t, j)
+	a.failAt = 0
+	endCooldown(j)
+
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 0)
+	j.tick()
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	time.Sleep(50 * time.Millisecond)
+	test.That(t, streamCount(a), test.ShouldEqual, 1)
+}
+
+func TestStreamed_MoveThatCannotStartWaitsForNeutralInput(t *testing.T) {
+	j, a, in := streamedJog(t, nil)
+	a.mu.Lock()
+	a.readErr = errors.New("arm is not answering")
+	a.mu.Unlock()
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	test.That(t, j.status()["last_error"], test.ShouldContainSubstring, "arm is not answering")
+	// The service stays started: no move was running.
+	test.That(t, j.status()["running"], test.ShouldEqual, true)
+
+	a.mu.Lock()
+	a.readErr = nil
+	a.mu.Unlock()
+	endCooldown(j)
+	j.tick()
+	time.Sleep(50 * time.Millisecond)
+	test.That(t, streamCount(a), test.ShouldEqual, 0)
+
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 0)
+	j.tick()
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+}
+
+func TestStreamed_FailedJointReadingsEndTheMove(t *testing.T) {
+	j, a, in := streamedJog(t, nil)
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	time.Sleep(200 * time.Millisecond)
+	a.mu.Lock()
+	a.readErr = errors.New("arm is not answering")
+	a.mu.Unlock()
+	began := time.Now()
+	waitForNoSession(t, j)
+	test.That(t, time.Since(began), test.ShouldBeLessThan, 500*time.Millisecond)
+
+	_, closed, stops, _ := a.snapshot()
+	test.That(t, closed, test.ShouldEqual, 0)
+	test.That(t, stops, test.ShouldEqual, 1)
+	test.That(t, j.status()["last_error"], test.ShouldContainSubstring, "arm is not answering")
+	test.That(t, j.status()["running"], test.ShouldEqual, false)
+}
+
+func TestStreamed_OneFailedJointReadingDoesNotEndTheMove(t *testing.T) {
+	j, a, in := streamedJog(t, nil)
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	time.Sleep(200 * time.Millisecond)
+	a.mu.Lock()
+	a.readErr = errors.New("arm is not answering")
+	a.mu.Unlock()
+	time.Sleep(streamSampleInterval + 10*time.Millisecond)
+	a.mu.Lock()
+	a.readErr = nil
+	a.mu.Unlock()
+	time.Sleep(300 * time.Millisecond)
+	test.That(t, j.sessionRunning(), test.ShouldBeTrue)
+}
+
+// armAtRestAfter returns how long the arm keeps moving from now on.
+func armAtRestAfter(t *testing.T, a *streamArm) time.Duration {
+	t.Helper()
+	began := time.Now()
+	lastMoved := began
+	last, _ := a.JointPositions(context.Background(), nil)
+	for time.Since(lastMoved) < 400*time.Millisecond {
+		if time.Since(began) > 15*time.Second {
+			t.Fatal("the arm did not come to rest")
+		}
+		time.Sleep(5 * time.Millisecond)
+		now, _ := a.JointPositions(context.Background(), nil)
+		for i := range now {
+			if now[i] != last[i] {
+				lastMoved = time.Now()
+			}
+		}
+		last = now
+	}
+	return lastMoved.Sub(began)
+}
+
+func TestStreamed_SlowArmStopsSoonAfterRelease(t *testing.T) {
+	// An arm at half speed, with a lag allowance wide enough that the move is
+	// not ended for it. The arm must not hold a backlog of points to work
+	// through once the input is released.
+	j, a, in := streamedJog(t, func(c *Config) {
+		lag := 60000.0
+		c.StreamedMaxLagMs = &lag
+	})
+	a.speed = 0.5
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	time.Sleep(3 * time.Second)
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 0)
+	moving := armAtRestAfter(t, a)
+
+	// Braking from the velocity cap and the runway, both at half speed.
+	brake := time.Duration(defaultStreamedMaxJointVelDegsPerSec / defaultStreamedMaxJointAccDegsPerSec2 * float64(time.Second))
+	runway := time.Duration(defaultStreamedRunwayMs * float64(time.Millisecond))
+	test.That(t, moving, test.ShouldBeLessThan, 2*(brake+runway+streamSampleInterval)+100*time.Millisecond)
+
+	waitForNoSession(t, j)
+	streams, closed, stops, faults := a.snapshot()
+	test.That(t, faults, test.ShouldBeEmpty)
+	test.That(t, closed, test.ShouldEqual, 1)
+	test.That(t, stops, test.ShouldEqual, 0)
+	assertCleanStream(t, streams[0])
+	a.mu.Lock()
+	queued := a.maxQueued
+	a.mu.Unlock()
+	test.That(t, queued, test.ShouldBeLessThan, runway+2*streamSampleInterval)
+}
+
+func TestStreamed_SlowArmAtSlowJogSpeedEndsTheMove(t *testing.T) {
+	j, a, in := streamedJog(t, func(c *Config) {
+		slow := 20.0
+		c.TranslationMMPerSec = &slow
+	})
+	a.speed = 0.5
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	began := time.Now()
+	waitForNoSession(t, j)
+	test.That(t, time.Since(began), test.ShouldBeLessThan, time.Second)
+
+	_, closed, stops, faults := a.snapshot()
+	test.That(t, faults, test.ShouldBeEmpty)
+	test.That(t, closed, test.ShouldEqual, 0)
+	test.That(t, stops, test.ShouldEqual, 1)
+	test.That(t, j.status()["last_error"], test.ShouldContainSubstring, "behind the trajectory")
+}
+
+func TestStreamed_SlowArmUnderABackAndForthJogEndsTheMove(t *testing.T) {
+	j, a, in := streamedJog(t, nil)
+	a.speed = 0.5
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 0.3)
+	j.tick()
+	a.waitForStream(t)
+	began := time.Now()
+	for deflection := -0.3; j.sessionRunning(); deflection = -deflection {
+		if time.Since(began) > 3*time.Second {
+			t.Fatal("the move went on with the arm at half speed")
+		}
+		time.Sleep(400 * time.Millisecond)
+		in.fire(input.AbsoluteX, input.PositionChangeAbs, deflection)
+	}
+	test.That(t, time.Since(began), test.ShouldBeLessThan, time.Second)
+	_, _, stops, _ := a.snapshot()
+	test.That(t, stops, test.ShouldEqual, 1)
+}
+
+func TestStreamed_InputThatGoesQuietCountsAsReleased(t *testing.T) {
+	j, a, in := streamedJog(t, func(c *Config) {
+		timeout := 150.0
+		c.InputTimeoutMs = &timeout
+	})
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	// A held deflection repeats, as the spacemouse controller's does.
+	for range 8 {
+		time.Sleep(50 * time.Millisecond)
+		in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	}
+	test.That(t, j.sessionRunning(), test.ShouldBeTrue)
+
+	// No further event: the arm brakes to rest and the move ends cleanly.
+	began := time.Now()
+	waitForNoSession(t, j)
+	test.That(t, time.Since(began), test.ShouldBeLessThan, 1200*time.Millisecond)
+	streams, closed, stops, faults := a.snapshot()
+	test.That(t, faults, test.ShouldBeEmpty)
+	test.That(t, closed, test.ShouldEqual, 1)
+	test.That(t, stops, test.ShouldEqual, 0)
+	assertCleanStream(t, streams[0])
+
+	// The stale deflection starts nothing, and a new event does.
+	j.tick()
+	time.Sleep(50 * time.Millisecond)
+	test.That(t, streamCount(a), test.ShouldEqual, 1)
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+}
+
+func TestStreamed_AxisInsideTheDeadbandDoesNotMoveTheArm(t *testing.T) {
+	j, a, in := streamedJog(t, func(c *Config) {
+		speed := testTransPerSec
+		c.TranslationMMPerSec = &speed
+	})
+	in.fire(input.AbsoluteY, input.PositionChangeAbs, 0.04)
+	in.fire(input.AbsoluteRZ, input.PositionChangeAbs, -0.04)
+	j.tick()
+	time.Sleep(50 * time.Millisecond)
+	test.That(t, streamCount(a), test.ShouldEqual, 0)
+
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	time.Sleep(time.Second)
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 0)
+	waitForNoSession(t, j)
+
+	streams, _, _, faults := a.snapshot()
+	test.That(t, faults, test.ShouldBeEmpty)
+	start := fk(t, j.kinematic, sixJointHome)
+	end := fk(t, j.kinematic, streams[0][len(streams[0])-1].Positions)
+	moved := end.Point().Sub(start.Point())
+	test.That(t, moved.X, test.ShouldBeGreaterThan, 30)
+	test.That(t, math.Hypot(moved.Y, moved.Z), test.ShouldBeLessThan, 0.25)
+	test.That(t, rotationVector(start.Orientation(), end.Orientation()).Norm()*180/math.Pi, test.ShouldBeLessThan, 0.05)
+}
+
+func TestStreamed_SurvivesRandomInputStartStopAndClose(t *testing.T) {
+	hz := 50.0
+	j, a, in := streamedJog(t, func(c *Config) { c.TickHz = &hz })
+	var wg sync.WaitGroup
+	quit := make(chan struct{})
+	loop := func(seed int64, body func(rng *rand.Rand)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rng := rand.New(rand.NewSource(seed))
+			for {
+				select {
+				case <-quit:
+					return
+				default:
+					body(rng)
+				}
+			}
+		}()
+	}
+	loop(1, func(rng *rand.Rand) {
+		control := axisControls[rng.Intn(6)]
+		value := 0.0
+		if rng.Intn(3) > 0 {
+			value = rng.Float64()*2 - 1
+		}
+		in.fire(control, input.PositionChangeAbs, value)
+		if rng.Intn(20) == 0 {
+			in.fire(control, input.Disconnect, 0)
+		}
+		time.Sleep(time.Duration(rng.Intn(60)) * time.Millisecond)
+	})
+	loop(2, func(rng *rand.Rand) {
+		command := "start"
+		if rng.Intn(2) == 0 {
+			command = "stop"
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(rng.Intn(800))*time.Millisecond)
+		_, _ = j.DoCommand(ctx, map[string]interface{}{"command": command})
+		cancel()
+		time.Sleep(time.Duration(rng.Intn(300)) * time.Millisecond)
+	})
+	time.Sleep(3 * time.Second)
+
+	closed := make(chan struct{})
+	go func() {
+		_ = j.Close(context.Background())
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(20 * time.Second):
+		t.Fatal("Close did not return")
+	}
+	close(quit)
+	wg.Wait()
+
+	test.That(t, j.sessionRunning(), test.ShouldBeFalse)
+	streams, cleanlyClosed, stops, _ := a.snapshot()
+	moves := 0
+	for _, s := range streams {
+		if len(s) > 0 {
+			moves++
+		}
+	}
+	// Every move that reached the arm was closed at rest or stopped.
+	test.That(t, cleanlyClosed+stops, test.ShouldBeGreaterThanOrEqualTo, moves)
 }
 
 func TestStreamed_ArmRunningBelowFullSpeedEndsTheMove(t *testing.T) {
@@ -720,24 +1081,68 @@ func TestStreamed_ArmRunningBelowFullSpeedEndsTheMove(t *testing.T) {
 	test.That(t, time.Duration(len(streams[0]))*streamStep, test.ShouldBeLessThan, 2500*time.Millisecond)
 }
 
-func TestTrackingError_ComparesWithThePointDueAtTheSampleTime(t *testing.T) {
-	var sent []arm.TrajectoryPoint
-	for k := 50; k < 150; k++ {
-		sent = append(sent, arm.TrajectoryPoint{
+// rampPoints returns points 10 ms apart whose first joint moves 0.01 rad per
+// point.
+func rampPoints(from, to int) []arm.TrajectoryPoint {
+	var points []arm.TrajectoryPoint
+	for k := from; k < to; k++ {
+		points = append(points, arm.TrajectoryPoint{
 			Time:      time.Duration(k) * streamStep,
 			Positions: []referenceframe.Input{0.01 * float64(k), -1},
 		})
 	}
+	return points
+}
+
+func TestArmProgress_FollowsTheArmsJointPositions(t *testing.T) {
 	zero := time.Now()
-	at := func(d time.Duration, q0 float64) jointSample {
-		return jointSample{at: zero.Add(d), joints: []referenceframe.Input{q0, -1}}
+	var p armProgress
+	p.start(zero)
+	p.add(rampPoints(0, 100))
+	reading := func(at time.Duration, q0 float64) jointSample {
+		return jointSample{at: zero.Add(at), joints: []referenceframe.Input{q0, -1}}
 	}
-	test.That(t, trackingError(sent, zero, at(time.Second, 1.0)), test.ShouldAlmostEqual, 0, 1e-9)
-	test.That(t, trackingError(sent, zero, at(time.Second+4*time.Millisecond, 1.0)), test.ShouldAlmostEqual, 0, 1e-9)
-	test.That(t, trackingError(sent, zero, at(time.Second, 0.8)), test.ShouldAlmostEqual, 0.2, 1e-9)
-	// Outside the points held, the nearest end stands in.
-	test.That(t, trackingError(sent, zero, at(0, 0.5)), test.ShouldAlmostEqual, 0, 1e-9)
-	test.That(t, trackingError(sent, zero, at(5*time.Second, 1.49)), test.ShouldAlmostEqual, 0, 1e-9)
+
+	// An arm at half speed is at point 10 after 200 ms.
+	test.That(t, p.observe(reading(200*time.Millisecond, 0.10)), test.ShouldAlmostEqual, 0, 1e-9)
+	test.That(t, p.reached, test.ShouldEqual, 100*time.Millisecond)
+	test.That(t, p.lag(), test.ShouldEqual, 100*time.Millisecond)
+	test.That(t, p.points[0].Time, test.ShouldEqual, 100*time.Millisecond)
+
+	// Between readings the estimate moves on with the clock.
+	test.That(t, p.estimate(zero.Add(230*time.Millisecond)), test.ShouldEqual, 130*time.Millisecond)
+
+	// The estimate does not move back, and reports how far off the arm is.
+	test.That(t, p.observe(reading(250*time.Millisecond, 0.05)), test.ShouldAlmostEqual, 0.05, 1e-9)
+	test.That(t, p.reached, test.ShouldEqual, 100*time.Millisecond)
+
+	// The arm cannot have covered more trajectory than the time that passed.
+	p.observe(reading(300*time.Millisecond, 0.90))
+	test.That(t, p.reached, test.ShouldEqual, 100*time.Millisecond+50*time.Millisecond+streamSampleJitter)
+}
+
+func TestArmProgress_EstimateIsNeverAheadOfTheClock(t *testing.T) {
+	zero := time.Now()
+	var p armProgress
+	p.start(zero)
+	p.add(rampPoints(0, 100))
+	p.observe(jointSample{at: zero.Add(100 * time.Millisecond), joints: []referenceframe.Input{0.5, -1}})
+	test.That(t, p.estimate(zero.Add(105*time.Millisecond)), test.ShouldEqual, 105*time.Millisecond)
+}
+
+func TestArmProgress_TakesTheLatestPointWhileTheTrajectoryHoldsStill(t *testing.T) {
+	zero := time.Now()
+	var p armProgress
+	p.start(zero)
+	var still []arm.TrajectoryPoint
+	for k := 0; k < 100; k++ {
+		still = append(still, arm.TrajectoryPoint{
+			Time: time.Duration(k) * streamStep, Positions: []referenceframe.Input{0.3, -1},
+		})
+	}
+	p.add(still)
+	p.observe(jointSample{at: zero.Add(400 * time.Millisecond), joints: []referenceframe.Input{0.3, -1}})
+	test.That(t, p.reached, test.ShouldEqual, 400*time.Millisecond+streamSampleJitter)
 }
 
 func TestStreamed_MaxLagSetsHowFarBehindTheArmMayBe(t *testing.T) {
@@ -808,6 +1213,16 @@ func TestConfigValidate_StreamedAttributes(t *testing.T) {
 	test.That(t, err, test.ShouldNotBeNil)
 
 	c = base()
+	c.InputTimeoutMs = &negative
+	_, _, err = c.Validate("/foo")
+	test.That(t, err, test.ShouldNotBeNil)
+
+	c = base()
+	c.InputTimeoutMs = &zero
+	_, _, err = c.Validate("/foo")
+	test.That(t, err, test.ShouldBeNil)
+
+	c = base()
 	c.StreamedRunwayMs = &short
 	_, _, err = c.Validate("/foo")
 	test.That(t, err, test.ShouldNotBeNil)
@@ -819,4 +1234,64 @@ func TestConfigValidate_StreamedAttributes(t *testing.T) {
 	c.StreamedMaxLagMs = &ok
 	_, _, err = c.Validate("/foo")
 	test.That(t, err, test.ShouldBeNil)
+}
+
+func sleepFor(t *testing.T, ms int) {
+	t.Helper()
+	time.Sleep(time.Duration(ms) * time.Millisecond)
+}
+
+func TestPlanner_UR5eStaysInsideTheJointLimitsUnderRandomDeflection(t *testing.T) {
+	m := ur5e(t)
+	limits := m.DoF()
+	velMax, accMax := 30*math.Pi/180, 60*math.Pi/180
+	rng := rand.New(rand.NewSource(1))
+	// Each start has joints 5 degrees from a limit.
+	for _, start := range [][]referenceframe.Input{
+		deg(355, -90, 90, -90, -90, 355),
+		deg(0, -90, 175, -90, -90, 0),
+	} {
+		for trial := 0; trial < 20; trial++ {
+			p, err := newStreamPlanner(m, start, fk(t, m, start), velMax, accMax, 150, 30)
+			test.That(t, err, test.ShouldBeNil)
+			points := []arm.TrajectoryPoint{p.point()}
+			var vel [6]float64
+			for k := 0; k < 3000; k++ {
+				if k%150 == 0 {
+					for i := range vel {
+						vel[i] = rng.Float64()*2 - 1
+					}
+				}
+				pt := p.step(vel, true)
+				for i, q := range pt.Positions {
+					if q > limits[i].Max || q < limits[i].Min {
+						t.Fatalf("trial %d point %d: joint %d at %.3f deg is past its limit", trial, k, i, q*180/math.Pi)
+					}
+				}
+				points = append(points, pt)
+			}
+			points = append(points, brakeToRest(t, p)...)
+			assertTrajectory(t, points, followerVelHeadroom*velMax, followerAccHeadroom*accMax)
+			assertEndsAtRest(t, points)
+		}
+	}
+}
+
+func TestPlanner_UR5eJogsFromTheWristSingularityWithinTheCaps(t *testing.T) {
+	m := ur5e(t)
+	velMax, accMax := 30*math.Pi/180, 60*math.Pi/180
+	// Joint 5 at zero lines up the axes of joints 4 and 6.
+	start := deg(10, -80, 100, -110, 0, 20)
+	rng := rand.New(rand.NewSource(3))
+	for trial := 0; trial < 20; trial++ {
+		p, err := newStreamPlanner(m, start, fk(t, m, start), velMax, accMax, 100, 20)
+		test.That(t, err, test.ShouldBeNil)
+		d := r3.Vector{X: rng.NormFloat64(), Y: rng.NormFloat64(), Z: rng.NormFloat64()}.Normalize()
+		points := append([]arm.TrajectoryPoint{p.point()}, jogFor(p, [6]float64{d.X, d.Y, d.Z}, 200)...)
+		points = append(points, brakeToRest(t, p)...)
+		assertTrajectory(t, points, followerVelHeadroom*velMax, followerAccHeadroom*accMax)
+		assertEndsAtRest(t, points)
+		trans, _ := tcpSpeeds(t, m, points)
+		test.That(t, maxOf(trans), test.ShouldBeLessThanOrEqualTo, 100*1.02)
+	}
 }

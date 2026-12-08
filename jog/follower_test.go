@@ -138,7 +138,7 @@ func TestFollower_BrakesToRestWithoutReversing(t *testing.T) {
 	}
 	test.That(t, f.atRest(), test.ShouldBeTrue)
 	shortest := speed * speed / (2 * testAccMax)
-	test.That(t, f.pos[0]-from, test.ShouldBeBetween, shortest, 1.3*shortest)
+	test.That(t, f.pos[0]-from, test.ShouldBeBetween, shortest, 1.35*shortest)
 }
 
 func TestFollower_StopsBeforeAPositionBound(t *testing.T) {
@@ -161,6 +161,32 @@ func TestFollower_StopsBeforeAPositionBound(t *testing.T) {
 		// The joints stay in proportion, so the second joint stops as well.
 		test.That(t, f.pos[1], test.ShouldAlmostEqual, f.pos[0], 1e-9)
 	}
+}
+
+func TestFollower_StopsBeforeABoundWhileAnotherJointTakesTheAcceleration(t *testing.T) {
+	// The second joint's wanted velocity flips sign every step, as a solve
+	// next to a singularity can ask, and uses up the shared acceleration.
+	lower, upper := []float64{-1, -10}, []float64{0.5, 10}
+	for _, flip := range []float64{1, 10, 100} {
+		f := newJointFollower([]float64{0, 0}, lower, upper, testVelMax, testAccMax)
+		states := runFollower(f, 2000, func(k int) []float64 {
+			return []float64{testVelMax, flip * testVelMax * float64(1-2*(k%2))}
+		})
+		assertWithinLimits(t, states, testVelMax, testAccMax)
+		for k, s := range states {
+			if s.pos[0] > upper[0]+1e-4 {
+				t.Fatalf("flip %v step %d: joint 0 passes its bound at %v", flip, k, s.pos[0])
+			}
+		}
+	}
+}
+
+func TestFollower_KeepsHeadroomUnderTheCaps(t *testing.T) {
+	f := newJointFollower([]float64{0, 0}, noLower, noUpper, testVelMax, testAccMax)
+	states := runFollower(f, 300, func(k int) []float64 {
+		return map[bool][]float64{true: {9, -9}, false: {-9, 9}}[k%200 < 100]
+	})
+	assertWithinLimits(t, states, followerVelHeadroom*testVelMax, followerAccHeadroom*testAccMax)
 }
 
 func TestFollower_SettleEndsExactlyAtRest(t *testing.T) {

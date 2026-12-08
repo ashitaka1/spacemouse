@@ -58,7 +58,9 @@ of blowing up.
 | `streamed_max_joint_vel_degs_per_sec` | `30` | Streamed mode only. Velocity cap for every joint, in deg/s.         |
 | `streamed_max_joint_acc_degs_per_sec2` | `60` | Streamed mode only. Acceleration cap for every joint, in deg/s².   |
 | `streamed_runway_ms`      | `100`      | Streamed mode only. How far ahead of the arm the service keeps it supplied with trajectory points, in ms. At least `20`. |
-| `streamed_max_lag_ms`     | `200`      | Streamed mode only. How far behind the trajectory the arm may be before the service ends the move, in ms. |
+| `streamed_max_lag_ms`     | `200`      | Streamed mode only. How far behind the trajectory's clock the arm may be before the service ends the move, in ms. |
+| `streamed_collision_check` | `true`    | Streamed mode only. Refuse motion that would bring the arm, or anything mounted on it, into a collision. See [Collision check](#collision-check). |
+| `input_timeout_ms`        | `300`      | Streamed mode only. The service treats the input as released when no axis event has arrived for this long, in ms. `0` turns the timeout off. See [When the arm stops](#when-the-arm-stops). |
 
 ## DoCommand
 
@@ -71,8 +73,9 @@ service can share the arm.
 | `{"command": "stop"}`     | Disengage; the gripper button is ignored until `start`. Parks the arm at its current pose and closes the pipeline; returns once no further goal will be sent. In streamed mode, brakes the arm to rest and returns once the arm has finished the streamed move. |
 | `{"command": "status"}`   | No change.                                                               |
 
-Each returns `{"running": bool, "velocities": {...}}`. Repeating `start` or
-`stop` is a no-op. A command map with no `command` key returns
+Each returns `{"running": bool, "velocities": {...}}`. In streamed mode the
+result also has `last_error`, the error of the last failed move, until the next
+`start`. Repeating `start` or `stop` is a no-op. A command map with no `command` key returns
 `{"velocities": {...}}`.
 
 The engaged state lives only in the running service. Any reconfigure of the
@@ -113,6 +116,20 @@ motion service, because it reads the arm's pose in the world frame from it.
   100%. An arm that runs slower than the trajectory's clock falls behind, and
   the service then ends the move, as described under
   [When a move fails](#when-a-move-fails).
+- With the collision check on, the arm has a frame in the machine's frame
+  system. See [Collision check](#collision-check).
+- With the input timeout on, the input controller repeats the value of an axis
+  that the user holds deflected, more often than `input_timeout_ms`. The
+  `viam:spacemouse:controller` model repeats it every 100 ms. For a controller
+  that sends an event only when a value changes, set `input_timeout_ms` to `0`,
+  or the arm stops while the user holds a steady deflection.
+
+The arm module compares the first point of a streamed move with the arm's
+joint positions, and the Universal Robots module accepts a difference of up to
+`reject_move_request_threshold_deg`. The service starts each move at the joint
+positions that it has just read, so a small value is enough. The value is also
+the largest jump that the module would accept at the start of a move, so keep
+it small.
 
 Example for a Universal Robots arm:
 
@@ -144,24 +161,43 @@ The two joint caps apply to every joint. When the commanded motion needs a
 joint to move faster than `streamed_max_joint_vel_degs_per_sec`, all joints
 slow by the same factor, so the arm's end stays on the commanded line and moves
 slower than commanded. The arm speeds up and brakes at no more than
-`streamed_max_joint_acc_degs_per_sec2`. With the defaults, a joint at the
+`streamed_max_joint_acc_degs_per_sec2`. The service plans to 99% of the velocity
+cap and 98% of the acceleration cap, so that no trajectory point is exactly at
+a limit that the arm rejects. With the defaults, a joint at the
 velocity cap takes 0.5 s to stop. While the arm brakes it holds the proportion
 between its joints, not the line, so from a fast jog the arm's end can leave
-the line by a few millimeters.
+the line by a few millimeters. A joint that nears its limit brakes on its own
+so that it stops before the limit, and the arm's end leaves the line then too.
+
+At a singularity, such as a Universal Robots arm's wrist with joint 5 at zero,
+some directions need joint motion that the solver damps. The arm's end then
+moves slower than commanded, and it can leave the commanded line and turn by a
+few degrees. Jog away from the singularity before a move that has to be
+straight.
+
+Each axis is zero inside `deadband`. An axis that rests slightly off center
+does not move the arm while the user deflects another axis.
 
 `max_joint_vel_degs_per_sec` is not used in streamed mode. `tick_hz` sets only
 how often the service checks for a deflection that starts a move.
 
 The arm executes points as it receives them, and it faults if it runs out of
 points while the move is open. The service therefore keeps the arm supplied
-`streamed_runway_ms` ahead. The arm answers a change of the input after about
-that time. Raise the value if moves fail because the arm ran out of points.
+`streamed_runway_ms` ahead of the point that the arm has reached. It finds
+that point by reading the arm's joint positions 20 times a second, so the
+supply follows the arm and not the clock, and an arm that runs slow does not
+build up a backlog of motion. The arm answers a change of the input after
+about `streamed_runway_ms`. Raise the value if moves fail because the arm ran
+out of points.
 
 ### When the arm stops
 
 The arm brakes to rest, and the service closes the streamed move, when:
 
 - the user releases the input;
+- no axis event has arrived for `input_timeout_ms`, which is what the service
+  sees when the input controller or the connection to it hangs while an axis
+  is deflected;
 - the input controller reports a disconnect;
 - the service receives the `stop` command, which returns once the arm has
   finished the move;
@@ -171,8 +207,37 @@ When the commanded motion has no solution, the arm brakes to rest and stays
 there for as long as the deflection lasts, and the service logs a warning. That
 happens at the edge of the arm's reach, at a joint limit, and where the
 solution would jump to another configuration of the arm. A deflection in
-another direction moves the arm again. Next to a singularity the arm moves in
-the commanded direction but slower than commanded.
+another direction moves the arm again.
+
+### Collision check
+
+Streamed mode does not plan through the motion service, so the service checks
+collisions itself. When a move starts, the service reads the machine's frame
+system. For every trajectory point it then computes the geometries of the arm
+and of every frame mounted on the arm, such as a gripper or a camera, at two
+sets of joint positions: where the next point puts the arm, and where the arm
+comes to rest if it brakes from there. If a geometry comes within 2 mm of
+another geometry of the frame system, or of another part of the arm, the
+service refuses the motion. The arm brakes to rest ahead of the obstacle and
+stays there while the deflection lasts, and the service logs a warning that
+names the two geometries. A deflection that moves the two apart moves the arm
+again.
+
+The check has these limits:
+
+- It knows only the geometries in the frame system. An obstacle with no frame
+  and geometry in the machine's config is not seen.
+- A pair of geometries that already touches when the move starts is not
+  checked during that move, as in the motion service's planning. Neighboring
+  links of an arm overlap by design. A gripper that rests on a table at the
+  start can therefore be pushed further into it.
+- The service reads the frame system once for each move. It treats everything
+  that is not on the arm as standing still for the length of the move.
+- It checks single sets of joint positions, not the sweep between them. An
+  obstacle thinner than a few millimeters can be missed.
+
+If the arm has no frame in the frame system, no move starts, and the error
+says so. `streamed_collision_check: false` turns the check off.
 
 ### When a move fails
 
@@ -180,15 +245,23 @@ The service ends the move and calls `Stop` on the arm when:
 
 - the arm reports an error, for example because it rejected a trajectory point
   or ran out of points;
-- a joint is further from the trajectory than the distance it covers in
-  `streamed_max_lag_ms` at the velocity cap (6 degrees with the defaults, and
-  never less than 2 degrees), which means that the arm is not running at full
-  speed. The service compares the arm's joint positions with the trajectory
-  ten times a second. Without this check, an arm that runs slower than the
-  trajectory's clock would queue points and keep moving after the user
-  releases the input.
+- the arm is more than `streamed_max_lag_ms` behind the trajectory's clock,
+  which means that it is not running at full speed. The time from the first
+  point being sent until the arm starts to move counts toward the lag;
+- the arm's joint positions are more than 2 degrees from every point that the
+  arm can have reached;
+- reading the arm's joint positions fails three times in a row, or takes
+  longer than 350 ms.
 
-The service logs the error and starts no new move for one second.
+The service then stops as if it had received the `stop` command: `status`
+reports `"running": false` and the error in `last_error`, and the service logs
+the error. The arm moves again only after the `start` command, and only after
+every axis of the input has been back inside the deadband. A deflection that
+the user has held through the failure moves nothing.
+
+When a move cannot start, for example because the arm's joint positions cannot
+be read, the service stays started. It waits one second and for the input to
+return to neutral before it tries again.
 
 ## Speed guide
 

@@ -32,11 +32,20 @@ const (
 	streamStopArmTimeout = 10 * time.Second
 	streamWarnInterval   = time.Second
 
-	// How often the service compares the arm's joint positions with the
-	// trajectory, and the smallest distance between them that ends the move.
-	streamTrackInterval   = 100 * time.Millisecond
-	streamTrackMinTolRads = 2 * math.Pi / 180
-	streamTrackHistory    = 3 * time.Second
+	// How often the service reads the arm's joint positions to find how far
+	// along the trajectory the arm is, and how long one reading may take.
+	streamSampleInterval = 50 * time.Millisecond
+	streamSampleTimeout  = 100 * time.Millisecond
+	// Consecutive failed readings that end the move.
+	streamMaxFailedSamples = 3
+	// Allowance for the error in the time of a reading.
+	streamSampleJitter = 20 * time.Millisecond
+	// A reading this far from every point that the arm can have reached ends
+	// the move.
+	streamOffTrajectoryRads = 2 * math.Pi / 180
+	// Points whose distance from a reading differs by less than this count as
+	// equally near, and the latest of them is taken.
+	streamMatchTieRads = 5e-5
 )
 
 // streamPlanner turns the input controller's axis values into the trajectory
@@ -53,6 +62,10 @@ type streamPlanner struct {
 
 	transPerSec float64
 	rotPerSec   float64
+
+	// Refuses a step that would bring the arm into a collision. Nil when the
+	// collision check is off.
+	checker *collisionChecker
 
 	elapsed time.Duration
 	// The reason the last active step commanded no motion, or nil.
@@ -109,9 +122,45 @@ func (p *streamPlanner) step(vel [6]float64, active bool) arm.TrajectoryPoint {
 			want = w
 		}
 	}
+	if p.checker != nil && p.held == nil && active {
+		if err := p.wouldCollide(want); err != nil {
+			p.held = err
+			want = make([]float64, len(want))
+		}
+	}
 	p.follower.step(want, streamStep.Seconds())
 	p.elapsed += streamStep
 	return p.point()
+}
+
+// wouldCollide returns an error when a step at the wanted joint velocities
+// leads into a collision: at the joint positions that the step reaches, or at
+// the joint positions where the arm comes to rest if it brakes from there.
+// The second check is what lets a later step still brake in time. Each step
+// checks two joint configurations and nothing between them, so an obstacle
+// thinner than the distance that the arm covers in one step can be missed.
+func (p *streamPlanner) wouldCollide(want []float64) error {
+	h := streamStep.Seconds()
+	trial := p.follower.clone()
+	trial.step(want, h)
+	if err := p.checker.check(p.follower.pos, trial.pos); err != nil {
+		return err
+	}
+	fastest := 0.0
+	for _, v := range trial.vel {
+		fastest = math.Max(fastest, math.Abs(v))
+	}
+	if fastest == 0 {
+		return nil
+	}
+	// Braking takes the time to shed the fastest joint's velocity, and four
+	// steps more for the acceleration to turn around and to fade.
+	brakeTime := fastest/(followerAccHeadroom*p.follower.accMax) + 4*h
+	rest := make([]float64, len(trial.pos))
+	for i := range rest {
+		rest[i] = trial.pos[i] + trial.vel[i]*brakeTime/2
+	}
+	return p.checker.check(p.follower.pos, rest)
 }
 
 // jointVelocities returns the joint velocities that move the arm's end by one
@@ -171,25 +220,42 @@ type streamSession struct {
 	done   chan struct{}
 }
 
-// tickStreamed starts a streamed move when the input is deflected and none is
-// running. The session's own goroutine follows the input from there.
-func (j *jog) tickStreamed() {
-	if !j.anyAxisAboveDeadband(j.currentVelocities()) {
-		return
+// streamedVelocities returns the axis values that the streamed path acts on.
+// An axis inside the deadband counts as zero. All axes count as zero when no
+// axis event has arrived for inputTimeout, because the input controller, or
+// the connection to it, may have stopped while an axis was deflected.
+func (j *jog) streamedVelocities() [6]float64 {
+	if j.inputTimeout > 0 && time.Since(time.Unix(0, j.lastInputAt.Load())) > j.inputTimeout {
+		return [6]float64{}
 	}
+	vel := j.currentVelocities()
+	for i, v := range vel {
+		if math.Abs(v) <= j.deadband {
+			vel[i] = 0
+		}
+	}
+	return vel
+}
+
+// tickStreamed starts a streamed move when the input is deflected and none is
+// running. The session's own goroutine follows the input from there. After a
+// failed move, no move starts until every axis has been back inside the
+// deadband.
+func (j *jog) tickStreamed() {
+	neutral := !j.anyAxisAboveDeadband(j.currentVelocities())
 	j.moveMu.Lock()
-	busy := j.session != nil || time.Now().Before(j.errorUntil)
+	if neutral {
+		j.needNeutral = false
+	}
+	blocked := j.session != nil || j.needNeutral || time.Now().Before(j.errorUntil)
 	j.moveMu.Unlock()
-	if busy {
+	if blocked || j.streamedVelocities() == [6]float64{} {
 		return
 	}
 
 	planner, err := j.newSessionPlanner(j.cancelCtx)
 	if err != nil {
-		j.logger.CWarnw(j.cancelCtx, "streamed move not started", "err", err)
-		j.moveMu.Lock()
-		j.errorUntil = time.Now().Add(errorCooldown)
-		j.moveMu.Unlock()
+		j.sessionFailed(fmt.Errorf("streamed move not started: %w", err), false)
 		return
 	}
 
@@ -204,17 +270,33 @@ func (j *jog) tickStreamed() {
 		defer j.wg.Done()
 		defer cancel()
 		err := j.runStream(ctx, planner)
-		if err != nil && j.cancelCtx.Err() == nil {
-			j.logger.CWarnw(j.cancelCtx, "streamed move failed; the arm was stopped", "err", err)
+		if err != nil {
+			j.sessionFailed(fmt.Errorf("streamed move failed; the arm was stopped: %w", err), true)
 		}
 		j.moveMu.Lock()
 		j.session = nil
-		if err != nil {
-			j.errorUntil = time.Now().Add(errorCooldown)
-		}
 		j.moveMu.Unlock()
 		close(s.done)
 	}()
+}
+
+// sessionFailed records a failed streamed move. The next move waits for the
+// cooldown and for the input to return to neutral. With disengage set, the
+// service also stops, as it does on the stop command, and the operator has to
+// start it again.
+func (j *jog) sessionFailed(err error, disengage bool) {
+	if j.cancelCtx.Err() != nil {
+		return
+	}
+	j.logger.CWarnw(j.cancelCtx, err.Error(), "stopped_until_start", disengage)
+	j.moveMu.Lock()
+	j.errorUntil = time.Now().Add(errorCooldown)
+	j.needNeutral = true
+	j.lastError = err.Error()
+	j.moveMu.Unlock()
+	if disengage {
+		j.engaged.Store(false)
+	}
 }
 
 func (j *jog) newSessionPlanner(ctx context.Context) (*streamPlanner, error) {
@@ -228,20 +310,32 @@ func (j *jog) newSessionPlanner(ctx context.Context) (*streamPlanner, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read current pose: %w", err)
 	}
-	return newStreamPlanner(j.kinematic, seed, endInWorld,
+	p, err := newStreamPlanner(j.kinematic, seed, endInWorld,
 		j.streamVelMaxRads, j.streamAccMaxRads, j.transPerSec, j.rotPerSec)
+	if err != nil {
+		return nil, err
+	}
+	if j.frameSystem != nil {
+		p.checker, err = newCollisionChecker(cmdCtx, j.frameSystem, j.armName, seed)
+		if err != nil {
+			return nil, fmt.Errorf("set up the collision check: %w", err)
+		}
+	}
+	return p, nil
 }
 
-// jointSample is the arm's joint positions and the time they were read.
+// jointSample is one reading of the arm's joint positions, or the error that
+// the reading failed with, and the time of the reading.
 type jointSample struct {
 	at     time.Time
 	joints []referenceframe.Input
+	err    error
 }
 
-// sampleJoints reads the arm's joint positions every streamTrackInterval and
-// offers each reading on out, until ctx is done.
+// sampleJoints reads the arm's joint positions every streamSampleInterval and
+// sends each reading on out, until ctx is done.
 func (j *jog) sampleJoints(ctx context.Context, out chan<- jointSample) {
-	ticker := time.NewTicker(streamTrackInterval)
+	ticker := time.NewTicker(streamSampleInterval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -250,51 +344,108 @@ func (j *jog) sampleJoints(ctx context.Context, out chan<- jointSample) {
 		case <-ticker.C:
 		}
 		asked := time.Now()
-		readCtx, cancel := context.WithTimeout(ctx, streamTrackInterval)
+		readCtx, cancel := context.WithTimeout(ctx, streamSampleTimeout)
 		joints, err := j.arm.JointPositions(readCtx, nil)
 		cancel()
-		if err != nil {
-			continue
+		if ctx.Err() != nil {
+			return
 		}
 		select {
-		case out <- jointSample{at: asked.Add(time.Since(asked) / 2), joints: joints}:
-		default:
+		case out <- jointSample{at: asked.Add(time.Since(asked) / 2), joints: joints, err: err}:
+		case <-ctx.Done():
+			return
 		}
 	}
 }
 
-// trackingError returns how far, in radians, the worst joint of the sample is
-// from the point of sent that the arm should have reached at the sample's
-// time. zero is the time at which the arm started on the first point.
-func trackingError(sent []arm.TrajectoryPoint, zero time.Time, sample jointSample) float64 {
-	index := int((sample.at.Sub(zero) - sent[0].Time + streamStep/2) / streamStep)
-	index = max(0, min(len(sent)-1, index))
-	worst := 0.0
-	for i, q := range sent[index].Positions {
-		worst = math.Max(worst, math.Abs(q-sample.joints[i]))
+// armProgress estimates the trajectory time that the arm has reached. The arm
+// does not report it, so armProgress finds the sent point nearest to each
+// reading of the arm's joint positions. The estimate never moves back, and
+// between readings it moves forward no faster than the clock.
+type armProgress struct {
+	// When the arm received the first point.
+	zero time.Time
+	// The points sent, from the one the arm has reached onward.
+	points []arm.TrajectoryPoint
+	// The trajectory time of points[0], and when the arm was read there.
+	reached   time.Duration
+	reachedAt time.Time
+}
+
+func (a *armProgress) start(now time.Time) {
+	a.zero, a.reachedAt = now, now
+}
+
+func (a *armProgress) add(batch []arm.TrajectoryPoint) {
+	a.points = append(a.points, batch...)
+}
+
+// estimate returns the trajectory time that the arm has reached by now if it
+// has run at full speed since the last reading.
+func (a *armProgress) estimate(now time.Time) time.Duration {
+	return min(now.Sub(a.zero), a.reached+now.Sub(a.reachedAt))
+}
+
+// lag returns how far the arm was behind the trajectory's clock at the time
+// of the last reading.
+func (a *armProgress) lag() time.Duration {
+	return a.reachedAt.Sub(a.zero) - a.reached
+}
+
+// observe moves the estimate to the point nearest to the reading, among the
+// points that the arm can have reached since the last reading. It returns the
+// distance of the worst joint from that point in radians. Where the
+// trajectory holds still, or doubles back, several points are equally near,
+// and observe takes the latest: an estimate that runs ahead of the arm stalls
+// at the next reading, but one that runs behind would starve the arm of
+// points.
+func (a *armProgress) observe(sample jointSample) float64 {
+	latest := a.reached + sample.at.Sub(a.reachedAt) + streamSampleJitter
+	dist := make([]float64, 0, len(a.points))
+	best := math.Inf(1)
+	for _, pt := range a.points {
+		if pt.Time > latest {
+			break
+		}
+		worst := 0.0
+		for i, q := range pt.Positions {
+			worst = math.Max(worst, math.Abs(q-sample.joints[i]))
+		}
+		dist = append(dist, worst)
+		best = math.Min(best, worst)
 	}
-	return worst
+	at := len(dist) - 1
+	for dist[at] > best+streamMatchTieRads {
+		at--
+	}
+	a.points = a.points[at:]
+	a.reached, a.reachedAt = a.points[0].Time, sample.at
+	return dist[at]
 }
 
 // runStream streams one move to the arm and returns when the arm has finished
 // it. The arm executes points as it receives them and faults when it runs out
 // of points before the stream is closed, so runStream keeps the arm supplied
-// with points up to streamRunway ahead of the time it estimates the arm has
+// with points up to streamRunway ahead of the trajectory time that the arm has
 // reached, including while the arm holds still. It closes the stream once the
 // input is idle and the trajectory is at rest. When runStream returns an error
 // it has stopped the arm.
 //
-// The arm does not report how far it has executed. An arm that runs slower
-// than the trajectory's clock, as a Universal Robots arm does with its speed
-// slider below 100%, would queue points and keep moving after the input is
-// released. runStream therefore compares the arm's joint positions with the
-// trajectory, and ends the move with an error when the arm falls behind.
+// An arm that runs slower than the trajectory's clock, as a Universal Robots
+// arm does with its speed slider below 100%, executes every point late. If
+// runStream sent points by the clock, they would queue up in the arm, and the
+// arm would keep moving after the input is released. runStream therefore
+// measures the supply against armProgress, which follows the arm's joint
+// positions, so the arm never has more than streamRunway and the motion of
+// one sampling interval left to execute. It ends the move with an error when
+// the arm is more than streamMaxLag behind the clock, when the arm is not on
+// the trajectory, and when the joint positions cannot be read.
 //
 // The pacing follows RDK's streaming coordinator and teleop chaser
 // (go.viam.com/rdk/services/motion/builtin/streaming and .../teleop).
 func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 	rpcCtx, cancelRPC := context.WithCancel(ctx)
-	samples := make(chan jointSample, 1)
+	samples := make(chan jointSample)
 	samplerDone := make(chan struct{})
 	go func() {
 		defer close(samplerDone)
@@ -347,14 +498,13 @@ func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 	defer ticker.Stop()
 
 	var (
-		armClockZero time.Time
-		sentUpTo     time.Duration
-		sentAny      bool
-		lastWarn     time.Time
-		sent         []arm.TrajectoryPoint
+		progress      armProgress
+		sentUpTo      time.Duration
+		sentAny       bool
+		failedSamples int
+		lastSample    time.Time
+		lastWarn      time.Time
 	)
-	// The distance that a joint covers at the velocity cap in the allowed lag.
-	trackTol := math.Max(streamTrackMinTolRads, j.streamVelMaxRads*j.streamMaxLag.Seconds())
 	for {
 		select {
 		case <-ctx.Done():
@@ -362,30 +512,45 @@ func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 		case <-rpcDone:
 			return endedEarly(rpcErr)
 		case sample := <-samples:
-			if !sentAny {
+			if !sentAny || sample.at.Before(progress.zero) {
 				continue
 			}
-			if off := trackingError(sent, armClockZero, sample); off > trackTol {
-				return fmt.Errorf("arm is %.1f deg away from the trajectory; is it running below full speed?",
-					utils.RadToDeg(off))
+			lastSample = time.Now()
+			if sample.err != nil {
+				failedSamples++
+				if failedSamples == 1 {
+					j.logger.CWarnw(ctx, "reading the arm's joint positions failed during a streamed move", "err", sample.err)
+				}
+				if failedSamples >= streamMaxFailedSamples {
+					return fmt.Errorf("reading the arm's joint positions failed %d times in a row: %w",
+						failedSamples, sample.err)
+				}
+				continue
+			}
+			failedSamples = 0
+			if off := progress.observe(sample); off > streamOffTrajectoryRads {
+				return fmt.Errorf("arm is %.1f deg away from the trajectory", utils.RadToDeg(off))
+			}
+			if lag := progress.lag(); lag > j.streamMaxLag {
+				return fmt.Errorf("arm is %d ms behind the trajectory; is it running below full speed?",
+					lag.Milliseconds())
 			}
 			continue
 		case <-ticker.C:
 		}
 
-		vel := j.currentVelocities()
-		active := j.engaged.Load() && j.anyAxisAboveDeadband(vel)
+		vel := j.streamedVelocities()
+		active := j.engaged.Load() && vel != [6]float64{}
 		if !sentAny && !active {
 			return nil
 		}
 
 		var runway time.Duration
 		if sentAny {
-			runway = sentUpTo - time.Since(armClockZero)
-		}
-		if runway < 0 {
-			armClockZero = armClockZero.Add(-runway)
-			runway = 0
+			if quiet := time.Since(lastSample); quiet > streamSampleInterval+streamMaxFailedSamples*streamSampleTimeout {
+				return fmt.Errorf("no reading of the arm's joint positions for %d ms", quiet.Milliseconds())
+			}
+			runway = max(0, sentUpTo-progress.estimate(time.Now()))
 		}
 
 		var batch []arm.TrajectoryPoint
@@ -405,7 +570,7 @@ func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 		}
 		if p.held != nil && time.Since(lastWarn) > streamWarnInterval {
 			lastWarn = time.Now()
-			j.logger.CWarnw(ctx, "commanded motion has no solution; the arm is held at rest", "err", p.held)
+			j.logger.CWarnw(ctx, "the arm is held at rest", "err", p.held)
 		}
 
 		if len(batch) > 0 {
@@ -418,12 +583,10 @@ func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 			}
 			if !sentAny {
 				sentAny = true
-				armClockZero = time.Now()
+				lastSample = time.Now()
+				progress.start(lastSample)
 			}
-			sent = append(sent, batch...)
-			if keep := int(streamTrackHistory / streamStep); len(sent) > 2*keep {
-				sent = append([]arm.TrajectoryPoint(nil), sent[len(sent)-keep:]...)
-			}
+			progress.add(batch)
 		}
 		if finished {
 			return nil
