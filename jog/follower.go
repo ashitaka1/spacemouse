@@ -9,6 +9,9 @@ const (
 	// Share of the acceleration cap assumed when slowing a joint ahead of its
 	// position bound. The rest is headroom for tracking that braking curve.
 	followerBrakeFraction = 0.8
+	// Share of the acceleration cap that the follower uses, for the same
+	// reason as the velocity headroom.
+	followerAccHeadroom = 0.98
 
 	followerRestVelRads = 1e-4
 	followerRestAccRads = 1e-2
@@ -49,36 +52,53 @@ func newJointFollower(start, lower, upper []float64, velMax, accMax float64) *jo
 	}
 }
 
+func (f *jointFollower) clone() *jointFollower {
+	c := *f
+	c.pos = append([]float64(nil), f.pos...)
+	c.vel = append([]float64(nil), f.vel...)
+	c.acc = append([]float64(nil), f.acc...)
+	return &c
+}
+
+// allowedSpeed returns the highest speed at which joint i may move in the
+// direction of dir: the velocity cap, or less when the joint is close enough
+// to its bound in that direction that it has to slow to stop on it.
+func (f *jointFollower) allowedSpeed(i int, dir, h float64) float64 {
+	room := f.upper[i] - f.pos[i]
+	if dir < 0 {
+		room = f.pos[i] - f.lower[i]
+	}
+	// The velocity takes two steps to change, so the braking curve is read
+	// at the position the joint reaches by then.
+	room -= math.Abs(f.vel[i]) * 2 * h
+	brake := followerBrakeFraction * f.accMax
+	return math.Min(followerVelHeadroom*f.velMax, math.Sqrt(2*brake*math.Max(0, room)))
+}
+
+// accelerationTo returns the acceleration at the end of the step that brings
+// joint i to the velocity want with zero acceleration in two steps, without
+// overshoot, given acceleration that varies linearly across a step.
+func (f *jointFollower) accelerationTo(i int, want, h float64) float64 {
+	return (want-f.vel[i])/h - f.acc[i]/2
+}
+
 // step advances every joint by h seconds toward the wanted joint velocities.
 func (f *jointFollower) step(want []float64, h float64) {
-	// One factor for all joints keeps each within the velocity cap and within
-	// the speed from which it can still stop before its bound.
-	scale := 1.0
-	brake := followerBrakeFraction * f.accMax
-	for i, w := range want {
-		if w == 0 {
-			continue
-		}
-		room := f.upper[i] - f.pos[i]
-		if w < 0 {
-			room = f.pos[i] - f.lower[i]
-		}
-		// The velocity takes two steps to change, so the braking curve is read
-		// at the position the joint reaches by then.
-		room -= math.Abs(f.vel[i]) * 2 * h
-		allowed := math.Min(followerVelHeadroom*f.velMax, math.Sqrt(2*brake*math.Max(0, room)))
-		scale = math.Min(scale, allowed/math.Abs(w))
-	}
+	accCap := followerAccHeadroom * f.accMax
 
-	// With acceleration that varies linearly across a step, this acceleration
-	// brings a joint to its wanted velocity with zero acceleration in two
-	// steps, without overshoot.
+	// One factor for all joints keeps each within its allowed speed.
+	scale := 1.0
+	for i, w := range want {
+		if w != 0 {
+			scale = math.Min(scale, f.allowedSpeed(i, w, h)/math.Abs(w))
+		}
+	}
 	accWant := make([]float64, len(want))
 	accScale := 1.0
 	for i, w := range want {
-		accWant[i] = (scale*w-f.vel[i])/h - f.acc[i]/2
-		if a := math.Abs(accWant[i]); a > f.accMax {
-			accScale = math.Min(accScale, f.accMax/a)
+		accWant[i] = f.accelerationTo(i, scale*w, h)
+		if a := math.Abs(accWant[i]); a > accCap {
+			accScale = math.Min(accScale, accCap/a)
 		}
 	}
 
@@ -86,8 +106,11 @@ func (f *jointFollower) step(want []float64, h float64) {
 		prevAcc := f.acc[i]
 		acc := accScale * accWant[i]
 		vel := f.vel[i] + (prevAcc+acc)/2*h
-		if math.Abs(vel) > f.velMax {
-			acc = math.Max(-f.accMax, math.Min(f.accMax, 2*(math.Copysign(f.velMax, vel)-f.vel[i])/h-prevAcc))
+		// The shared factor can leave a joint with less braking than it needs
+		// ahead of its bound, or with a velocity over the cap. Such a joint
+		// brakes on its own, out of proportion with the others.
+		if allowed := f.allowedSpeed(i, vel, h); math.Abs(vel) > allowed {
+			acc = math.Max(-accCap, math.Min(accCap, f.accelerationTo(i, math.Copysign(allowed, vel), h)))
 			vel = f.vel[i] + (prevAcc+acc)/2*h
 		}
 		f.pos[i] += f.vel[i]*h + (2*prevAcc+acc)/6*h*h
