@@ -44,7 +44,11 @@ const (
 	streamAbandonTimeout = 2 * time.Second
 	streamWarnInterval   = time.Second
 	// How long after its first batch the arm can still refuse a stream
-	// because another client's move is running: a round trip, with a margin.
+	// because another client's move is running. It assumes a round trip to
+	// the arm well under 200 ms. Over a slower link, such as a remote part
+	// reached over WebRTC, a refusal can arrive after the window; the service
+	// then takes it for a failure of its own stream and stops the arm, which
+	// ends the other client's move.
 	streamRefusalWindow = 200 * time.Millisecond
 
 	// How often the service reads the arm's joint positions to find how far
@@ -290,9 +294,12 @@ func (j *jog) tickStreamed() {
 		defer cancel()
 		err := j.runStream(ctx, planner)
 		var busy *armBusyError
+		var notStarted *streamNotStartedError
 		switch {
 		case errors.As(err, &busy):
 			j.sessionFailed(fmt.Errorf("the arm refused the streamed move and was not stopped: %w", err), false)
+		case errors.As(err, &notStarted):
+			j.sessionFailed(fmt.Errorf("streamed move ended before the arm received a point; the arm was not stopped: %w", err), false)
 		case err != nil:
 			// The arm ends the stream itself when something bumps it. The
 			// operator is at the controls, so the service stays started and
@@ -590,12 +597,23 @@ func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 	// refusalDeadline is when a refusal of the stream would have arrived by.
 	refusalDeadline := time.Now().Add(streamRefusalWindow)
 	// refusedByArm reports whether the arm ended the stream with a refusal
-	// before refusalDeadline. Call it only after rpcDone is closed.
+	// before refusalDeadline, or before it received a batch: such a call ran
+	// nothing of the service's, whatever the time it took. Call it only after
+	// rpcDone is closed.
 	refusedByArm := func() bool {
-		return refused(rpcErr) && rpcEndedAt.Before(refusalDeadline)
+		return refused(rpcErr) && (!sentAny || rpcEndedAt.Before(refusalDeadline))
 	}
 	defer func() {
 		var busy *armBusyError
+		if err != nil && !sentAny && !errors.As(err, &busy) {
+			err = &streamNotStartedError{err: err}
+		}
+		var notStarted *streamNotStartedError
+		if errors.As(err, &notStarted) {
+			close(batches)
+			j.awaitCancelled(rpcDone, "streamed move")
+			return
+		}
 		if err != nil && !errors.As(err, &busy) {
 			select {
 			case <-rpcDone:
@@ -623,15 +641,23 @@ func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 		close(batches)
 		select {
 		case <-rpcDone:
-			if refusedByArm() {
+			switch {
+			case refusedByArm():
 				err = &armBusyError{rpcErr: rpcErr}
-			} else if rpcErr != nil {
+			case rpcErr != nil && !sentAny:
+				err = &streamNotStartedError{err: rpcErr}
+			case rpcErr != nil:
 				err = fmt.Errorf("arm did not finish the stream: %w", rpcErr)
 				stopArm()
 			}
 		case <-time.After(streamCloseTimeout):
 			err = errors.New("arm did not report the end of the stream")
-			stopArm()
+			if !sentAny {
+				err = &streamNotStartedError{err: err}
+				cancelRPC()
+			} else {
+				stopArm()
+			}
 			j.awaitCancelled(rpcDone, "streamed move")
 		}
 	}()
@@ -759,6 +785,15 @@ func (e *armEndedError) Error() string {
 }
 
 func (e *armEndedError) Unwrap() error { return e.rpcErr }
+
+// streamNotStartedError reports that a streamed move ended before the arm had
+// received a point of it. The arm ran nothing of the move, so the service does
+// not stop it: a stop could end another client's move.
+type streamNotStartedError struct{ err error }
+
+func (e *streamNotStartedError) Error() string { return e.err.Error() }
+
+func (e *streamNotStartedError) Unwrap() error { return e.err }
 
 // armBusyError reports that the arm refused a streamed move because another
 // command was already moving it.
