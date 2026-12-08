@@ -137,6 +137,9 @@ func (r *Reader) Snapshot() ([6]float64, map[input.Control]bool) {
 // Run drives the open → read → close → retry cycle until ctx is cancelled.
 func (r *Reader) Run(ctx context.Context) {
 	backoff := 250 * time.Millisecond
+	// The error of the last failed open since the device was last open, so
+	// that a retry that fails in the same way is not logged again.
+	var openErr string
 	for {
 		if ctx.Err() != nil {
 			r.emitDisconnect()
@@ -144,11 +147,18 @@ func (r *Reader) Run(ctx context.Context) {
 		}
 		h, err := hidOpen(r.dev.VendorID, r.dev.ProductID, r.serial, r.path)
 		if err != nil {
-			r.logger.CDebugw(ctx, "hid open failed, will retry", "device", r.dev.Name, "err", err)
+			if err.Error() != openErr {
+				openErr = err.Error()
+				r.logger.CWarnw(ctx, "cannot open the SpaceMouse; retrying until it opens", "device", r.dev.Name, "err", err)
+			}
 			if !sleep(ctx, backoff) {
 				return
 			}
 			continue
+		}
+		if openErr != "" {
+			openErr = ""
+			r.logger.CInfow(ctx, "opened the SpaceMouse", "device", r.dev.Name)
 		}
 		r.setHandle(h, true)
 		r.emitConnect()

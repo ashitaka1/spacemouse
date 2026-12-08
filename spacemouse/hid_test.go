@@ -3,6 +3,7 @@ package spacemouse
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -244,4 +245,40 @@ func TestMultiAxisPath_FailsWhenNoMultiAxisInterfaceIsConnected(t *testing.T) {
 	test.That(t, err, test.ShouldNotBeNil)
 	_, err = multiAxisPath(infos, 0x256f, 0xc63a, "B")
 	test.That(t, err, test.ShouldNotBeNil)
+}
+
+func TestRun_LogsEachDistinctOpenFailureOnceAndTheOpenThatFollows(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	results := []error{
+		errors.New("permission denied"),
+		errors.New("permission denied"),
+		errors.New("no multi-axis controller is connected"),
+		nil,
+	}
+	calls := 0
+	defer func(orig func(uint16, uint16, string, string) (hidHandle, error)) { hidOpen = orig }(hidOpen)
+	hidOpen = func(uint16, uint16, string, string) (hidHandle, error) {
+		err := results[calls]
+		calls++
+		if err != nil {
+			return nil, err
+		}
+		cancel()
+		return &quietHandle{}, nil
+	}
+
+	logger, logs := logging.NewObservedTestLogger(t)
+	r := NewReader(*LookupDevice(0x256f, 0xc63a), "", "", logger, func(input.Event) {})
+	r.Run(ctx)
+
+	test.That(t, calls, test.ShouldEqual, 4)
+	warnings := logs.FilterMessage("cannot open the SpaceMouse; retrying until it opens").All()
+	test.That(t, len(warnings), test.ShouldEqual, 2)
+	test.That(t, warnings[0].Level.String(), test.ShouldEqual, "warn")
+	test.That(t, warnings[0].ContextMap()["err"], test.ShouldEqual, "permission denied")
+	test.That(t, warnings[1].ContextMap()["err"], test.ShouldEqual, "no multi-axis controller is connected")
+	opened := logs.FilterMessage("opened the SpaceMouse").All()
+	test.That(t, len(opened), test.ShouldEqual, 1)
+	test.That(t, opened[0].Level.String(), test.ShouldEqual, "info")
 }

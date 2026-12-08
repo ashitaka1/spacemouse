@@ -36,6 +36,9 @@ stopped. A read that times out means that the device has nothing to report,
 not that it has disconnected. When a device sends no report for 500 ms, the
 controller sends zero for every deflected axis, so a held deflection does not
 outlast a device that has stopped reporting.
+The controller retries a device that it cannot open every 250 ms. It logs a
+warning for each new error, not for each retry, and logs at info level when the
+device opens after a failure.
 
 ### `viam:spacemouse:discovery` (discovery service)
 
