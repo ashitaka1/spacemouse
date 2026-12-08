@@ -5,7 +5,7 @@ with a sibling discovery service that enumerates connected devices.
 
 ## Models
 
-### `viam:spacemouse:controller` (input_controller)
+### `viamdemo:spacemouse:controller` (input_controller)
 
 Config:
 
@@ -13,7 +13,7 @@ Config:
 {
   "name": "my-spacemouse",
   "api": "rdk:component:input_controller",
-  "model": "viam:spacemouse:controller",
+  "model": "viamdemo:spacemouse:controller",
   "attributes": {
     "vendor_id": "256f",
     "product_id": "c63a"
@@ -35,13 +35,13 @@ loop's clock, so a consumer can tell a steady hold from a read loop that has
 stopped. A device that sends no report for 500 ms counts as disconnected, and
 the controller then sends zero for every axis and a `Disconnect` event.
 
-### `viam:spacemouse:discovery` (discovery service)
+### `viamdemo:spacemouse:discovery` (discovery service)
 
 Returns one suggested `input_controller` config per connected supported
 device. Useful during setup to see what the host currently sees without
 having to run `lsusb`.
 
-### `viam:spacemouse:jog` (generic service)
+### `viamdemo:spacemouse:jog` (generic service)
 
 Jogs an arm's end effector from a 6-axis input_controller via the motion
 service's teleop pipeline. TCP speed is bounded directly by

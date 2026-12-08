@@ -7,19 +7,19 @@
   "models": [
     {
       "api": "rdk:component:input_controller",
-      "model": "viam:spacemouse:controller",
+      "model": "viamdemo:spacemouse:controller",
       "short_description": "Exposes a 3Dconnexion SpaceMouse as a Viam input_controller with 6 absolute axes and buttons.",
       "markdown_link": "README.md"
     },
     {
       "api": "rdk:service:discovery",
-      "model": "viam:spacemouse:discovery",
+      "model": "viamdemo:spacemouse:discovery",
       "short_description": "Enumerates connected SpaceMouse devices as suggested input_controller configs.",
       "markdown_link": "README.md"
     },
     {
       "api": "rdk:service:generic",
-      "model": "viam:spacemouse:jog",
+      "model": "viamdemo:spacemouse:jog",
       "short_description": "Jogs an arm's end effector from any input_controller exposing six absolute axes.",
       "markdown_link": "README.md"
     }

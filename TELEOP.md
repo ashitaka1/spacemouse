@@ -1,6 +1,6 @@
 # Arm teleop with the SpaceMouse
 
-`viam:spacemouse:jog` turns a 6-axis `input_controller` into fluid end-effector
+`viamdemo:spacemouse:jog` turns a 6-axis `input_controller` into fluid end-effector
 motion via the motion service's teleop pipeline.
 
 End-effector speed is bounded directly by `translation_mm_per_sec` and
@@ -31,7 +31,7 @@ of blowing up.
 {
   "name": "jog",
   "api": "rdk:service:generic",
-  "model": "viam:spacemouse:jog",
+  "model": "viamdemo:spacemouse:jog",
   "attributes": {
     "arm": "my-arm",
     "input_controller": "my-spacemouse",
@@ -92,7 +92,7 @@ In streamed mode `auto_start` is `false` unless the config sets it, and a
 rebuilt service starts no move until it has seen every axis inside the
 deadband for 300 ms, so a deflection that the user holds through the rebuild
 moves nothing. That holds for an input controller that repeats a held value,
-as `viam:spacemouse:controller` does. A controller that sends an event only
+as `viamdemo:spacemouse:controller` does. A controller that sends an event only
 when a value changes says nothing about a held deflection after a rebuild, and
 the arm then moves at the next change of that value.
 
@@ -136,7 +136,7 @@ motion service, because it reads the arm's pose in the world frame from it.
   is `true`.
 - With the input timeout on, the input controller repeats the value of an axis
   that the user holds deflected, more often than `input_timeout_ms`. The
-  `viam:spacemouse:controller` model repeats it every 100 ms for as long as
+  `viamdemo:spacemouse:controller` model repeats it every 100 ms for as long as
   its read loop runs and the device keeps reporting. For a controller that
   sends an event only when a value changes, set `input_timeout_ms` to `0`, or
   the arm stops while the user holds a steady deflection.
@@ -154,7 +154,7 @@ Example for a Universal Robots arm:
 {
   "name": "jog",
   "api": "rdk:service:generic",
-  "model": "viam:spacemouse:jog",
+  "model": "viamdemo:spacemouse:jog",
   "attributes": {
     "arm": "my-arm",
     "input_controller": "my-spacemouse",

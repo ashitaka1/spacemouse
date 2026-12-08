@@ -17,7 +17,7 @@ import (
 )
 
 // Model is the discovery service model for SpaceMouse enumeration.
-var Model = resource.NewModel("viam", "spacemouse", "discovery")
+var Model = resource.NewModel("viamdemo", "spacemouse", "discovery")
 
 // Config is empty — the service enumerates all supported devices on the host.
 type Config struct {

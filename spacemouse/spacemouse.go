@@ -14,7 +14,7 @@ import (
 )
 
 // Model is the registered Viam model for this input_controller.
-var Model = resource.NewModel("viam", "spacemouse", "controller")
+var Model = resource.NewModel("viamdemo", "spacemouse", "controller")
 
 // Config picks a specific SpaceMouse by USB vendor/product ID, with optional
 // serial or OS device path for disambiguation when multiple identical devices

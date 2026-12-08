@@ -24,7 +24,7 @@ import (
 )
 
 // Model is the registered Viam model.
-var Model = resource.NewModel("viam", "spacemouse", "jog")
+var Model = resource.NewModel("viamdemo", "spacemouse", "jog")
 
 const (
 	defaultDeadband              = 0.05
