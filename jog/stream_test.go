@@ -349,10 +349,16 @@ type streamArm struct {
 	faults  []error
 	stops   int
 	failAt  int
+	// The error of the fault at failAt; nil means a generic fault.
+	failErr error
 	// When set, the arm refuses the next stream with this error after its
 	// first batch, without moving, as an arm does while another client's
 	// move is running.
 	refuseErr error
+	// When set, the arm takes the next stream's points without moving and,
+	// when the stream is closed, refuses it with this error, as an arm does
+	// whose refusal arrives after a short stream has been closed.
+	refuseAtClose error
 	// Share of real time at which the arm executes a trajectory.
 	speed float64
 	// The most trajectory time that the arm has held unexecuted.
@@ -451,6 +457,13 @@ func (a *streamArm) runStream(
 			return a.fault(errors.New("ran out of points while the stream was open"))
 		case batch, ok := <-batches:
 			if !ok {
+				a.mu.Lock()
+				refuseAtClose := a.refuseAtClose
+				a.refuseAtClose = nil
+				a.mu.Unlock()
+				if refuseAtClose != nil {
+					return refuseAtClose
+				}
 				// The arm finishes the points it holds before it reports the end.
 				if !started.IsZero() {
 					select {
@@ -470,6 +483,11 @@ func (a *streamArm) runStream(
 				a.mu.Unlock()
 				return refuseErr
 			}
+			if a.refuseAtClose != nil {
+				a.streams[index] = append(a.streams[index], batch...)
+				a.mu.Unlock()
+				continue
+			}
 			if len(a.streams[index]) == 0 {
 				first := batch[0]
 				for i := range a.joints {
@@ -485,11 +503,14 @@ func (a *streamArm) runStream(
 			executed := time.Duration(float64(time.Since(started)) * a.speed)
 			a.maxQueued = max(a.maxQueued, batch[len(batch)-1].Time-executed)
 			received := len(a.streams[index])
-			failAt := a.failAt
+			failAt, failErr := a.failAt, a.failErr
 			a.mu.Unlock()
 			last = batch[len(batch)-1]
 			if failAt > 0 && received >= failAt {
-				return a.fault(errors.New("injected arm fault"))
+				if failErr == nil {
+					failErr = errors.New("injected arm fault")
+				}
+				return a.fault(failErr)
 			}
 			select {
 			case responses <- arm.Response{}:
@@ -829,10 +850,12 @@ func TestStreamed_ArmFaultStopsTheArmAndLeavesTheServiceStarted(t *testing.T) {
 	test.That(t, streamCount(a), test.ShouldEqual, 2)
 }
 
+const busyErrText = "rpc error: code = Internal desc = an actuation is already in progress"
+
 func TestStreamed_ArmBusyWithAnotherMoveIsNotStopped(t *testing.T) {
 	j, a, in := streamedJog(t, nil)
 	a.mu.Lock()
-	a.refuseErr = errors.New("rpc error: code = Internal desc = an actuation is already in progress")
+	a.refuseErr = errors.New(busyErrText)
 	a.mu.Unlock()
 	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
 	j.tick()
@@ -844,7 +867,7 @@ func TestStreamed_ArmBusyWithAnotherMoveIsNotStopped(t *testing.T) {
 	status := j.status()
 	test.That(t, status["running"], test.ShouldEqual, true)
 	test.That(t, status["last_error"], test.ShouldContainSubstring, "an actuation is already in progress")
-	test.That(t, status["last_error"], test.ShouldNotContainSubstring, "the arm was stopped")
+	test.That(t, status["last_error"], test.ShouldContainSubstring, "was not stopped")
 
 	// The deflection is still held, so the end of the cooldown moves nothing.
 	endCooldown(j)
@@ -858,6 +881,49 @@ func TestStreamed_ArmBusyWithAnotherMoveIsNotStopped(t *testing.T) {
 	j.tick()
 	a.waitForStream(t)
 	test.That(t, streamCount(a), test.ShouldEqual, 2)
+}
+
+func TestStreamed_ArmBusyAfterRunningTheStreamIsStopped(t *testing.T) {
+	// Once a joint reading has shown the arm running the service's stream,
+	// the stream is the service's own, whatever the message of the error
+	// that ends it.
+	j, a, in := streamedJog(t, nil)
+	a.failAt = 60
+	a.failErr = errors.New(busyErrText)
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	waitForNoSession(t, j)
+
+	_, _, stops, faults := a.snapshot()
+	test.That(t, len(faults), test.ShouldEqual, 1)
+	test.That(t, stops, test.ShouldEqual, 1)
+	test.That(t, j.status()["last_error"], test.ShouldContainSubstring, "the arm was stopped")
+}
+
+func TestStreamed_RefusalAfterAShortTapIsNotStopped(t *testing.T) {
+	// The input is released before the refusal arrives, so the service has
+	// already closed the stream when the arm refuses it. A stream that has
+	// sent active points closes only after the arm has run them, so a
+	// refusal after the close comes from a tap released before the first
+	// point was sent.
+	j, a, in := streamedJog(t, nil)
+	a.mu.Lock()
+	a.refuseAtClose = errors.New(busyErrText)
+	a.mu.Unlock()
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 0)
+	waitForNoSession(t, j)
+
+	streams, closed, stops, _ := a.snapshot()
+	test.That(t, streams[0], test.ShouldBeEmpty)
+	test.That(t, closed, test.ShouldEqual, 0)
+	test.That(t, stops, test.ShouldEqual, 0)
+	status := j.status()
+	test.That(t, status["running"], test.ShouldEqual, true)
+	test.That(t, status["last_error"], test.ShouldContainSubstring, "was not stopped")
 }
 
 func TestStreamed_MoveThatCannotStartWaitsForNeutralInput(t *testing.T) {
