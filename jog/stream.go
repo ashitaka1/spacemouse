@@ -285,7 +285,11 @@ func (j *jog) tickStreamed() {
 		defer cancel()
 		err := j.runStream(ctx, planner)
 		if err != nil {
-			j.sessionFailed(fmt.Errorf("streamed move failed; the arm was stopped: %w", err), true)
+			// The arm ends the stream itself when something bumps it. The
+			// operator is at the controls, so the service stays started and
+			// the next move begins once the input has been neutral.
+			var ended *armEndedError
+			j.sessionFailed(fmt.Errorf("streamed move failed; the arm was stopped: %w", err), !errors.As(err, &ended))
 		}
 		j.moveMu.Lock()
 		j.session = nil
@@ -692,11 +696,21 @@ func (j *jog) streamStopTimeout() time.Duration {
 	return time.Duration(brake*float64(time.Second)) + streamStopMargin
 }
 
-func endedEarly(rpcErr error) error {
-	if rpcErr == nil {
-		return errors.New("arm ended the stream while it was open")
+// armEndedError reports that the arm ended a streamed move that the service
+// still had open.
+type armEndedError struct{ rpcErr error }
+
+func (e *armEndedError) Error() string {
+	if e.rpcErr == nil {
+		return "arm ended the stream while it was open"
 	}
-	return fmt.Errorf("arm ended the stream while it was open: %w", rpcErr)
+	return "arm ended the stream while it was open: " + e.rpcErr.Error()
+}
+
+func (e *armEndedError) Unwrap() error { return e.rpcErr }
+
+func endedEarly(rpcErr error) error {
+	return &armEndedError{rpcErr: rpcErr}
 }
 
 // stopStream brakes the running streamed move to rest and returns once the arm

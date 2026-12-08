@@ -788,7 +788,7 @@ func streamCount(a *streamArm) int {
 	return len(streams)
 }
 
-func TestStreamed_ArmFaultStopsTheArmAndTheService(t *testing.T) {
+func TestStreamed_ArmFaultStopsTheArmAndLeavesTheServiceStarted(t *testing.T) {
 	j, a, in := streamedJog(t, nil)
 	a.failAt = 20
 	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
@@ -800,45 +800,24 @@ func TestStreamed_ArmFaultStopsTheArmAndTheService(t *testing.T) {
 	test.That(t, closed, test.ShouldEqual, 0)
 	test.That(t, stops, test.ShouldEqual, 1)
 	status := j.status()
-	test.That(t, status["running"], test.ShouldEqual, false)
+	test.That(t, status["running"], test.ShouldEqual, true)
 	test.That(t, status["last_error"], test.ShouldContainSubstring, "injected arm fault")
 
-	// The deflection is still held. Neither the end of the cooldown nor the
-	// start command moves the arm while it is.
+	// The deflection is still held, so the end of the cooldown moves nothing.
 	a.failAt = 0
 	endCooldown(j)
-	j.tick()
-	_, err := j.DoCommand(context.Background(), map[string]interface{}{"command": "start"})
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, j.status()["last_error"], test.ShouldBeNil)
 	j.tick()
 	time.Sleep(50 * time.Millisecond)
 	test.That(t, streamCount(a), test.ShouldEqual, 1)
 
-	// Back to neutral, then deflected again: the arm moves.
+	// Back to neutral, then deflected again: the arm moves without a start
+	// command.
 	in.fire(input.AbsoluteX, input.PositionChangeAbs, 0)
 	j.tick()
 	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
 	j.tick()
 	a.waitForStream(t)
-}
-
-func TestStreamed_NeutralInputAloneDoesNotRestartAfterAFault(t *testing.T) {
-	j, a, in := streamedJog(t, nil)
-	a.failAt = 20
-	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
-	j.tick()
-	a.waitForStream(t)
-	waitForNoSession(t, j)
-	a.failAt = 0
-	endCooldown(j)
-
-	in.fire(input.AbsoluteX, input.PositionChangeAbs, 0)
-	j.tick()
-	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
-	j.tick()
-	time.Sleep(50 * time.Millisecond)
-	test.That(t, streamCount(a), test.ShouldEqual, 1)
+	test.That(t, streamCount(a), test.ShouldEqual, 2)
 }
 
 func TestStreamed_MoveThatCannotStartWaitsForNeutralInput(t *testing.T) {
