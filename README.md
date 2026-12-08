@@ -40,7 +40,9 @@ outlast a device that has stopped reporting.
 ### `viam:spacemouse:discovery` (discovery service)
 
 Returns one suggested `input_controller` config per connected supported
-device. Useful during setup to see what the host currently sees without
+device. The config identifies the device by `vendor_id`, `product_id` and
+`serial`, not by a path such as `/dev/hidraw0`, because the OS numbers those
+paths again when the device or the host restarts. Useful during setup to see what the host currently sees without
 having to run `lsusb`.
 
 ### `viam:spacemouse:jog` (generic service)
