@@ -71,7 +71,7 @@ func firstCollision(t *testing.T, fs *referenceframe.FrameSystem, cur, goal []re
 }
 
 // TestPathCheckJoint checks a joint move from PATHCHECK_CUR to PATHCHECK_GOAL against the
-// arm itself and the office cell's table obstacle (the `table` frame at (98.5, 0, 25) with
+// arm itself and a sample table obstacle (the `table` frame at (98.5, 0, 25) with
 // its top box and its back panel).
 func TestPathCheckJoint(t *testing.T) {
 	if os.Getenv("PATHCHECK_CUR") == "" {
