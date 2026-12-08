@@ -25,7 +25,10 @@ const (
 	// How long one read waits for a report. It is shorter than
 	// axisRepeatInterval so that the loop comes round in time to repeat.
 	readPollInterval = 50 * time.Millisecond
-	// A device that sends no report for this long counts as disconnected.
+	// When a device sends no report for this long, the reader sets every
+	// axis to zero, so that a device that stops reporting while an axis is
+	// held does not leave the deflection in place. The device stays
+	// connected, because an idle device also sends no reports.
 	readSilenceLimit = 500 * time.Millisecond
 )
 
@@ -153,26 +156,22 @@ func (r *Reader) readLoop(ctx context.Context, h hidHandle) {
 			return
 		}
 		n, err := h.ReadWithTimeout(buf, readPollInterval)
-		if errors.Is(err, hid.ErrTimeout) && time.Since(lastReport) < readSilenceLimit {
-			r.repeatHeldAxes(time.Now())
-			continue
-		}
-		if err != nil {
+		// go-hid returns ErrTimeout on an idle puck, not (0, nil); treat it as "no data this window" and keep reading.
+		if err != nil && !errors.Is(err, hid.ErrTimeout) {
 			if errors.Is(err, context.Canceled) {
 				return
-			}
-			// go-hid returns ErrTimeout on an idle puck, not (0, nil); treat it as "no data this window" and keep reading.
-			if errors.Is(err, hid.ErrTimeout) {
-				continue
 			}
 			r.logger.CDebugw(ctx, "hid read error, treating as disconnect", "device", r.dev.Name, "err", err)
 			return
 		}
+		now := time.Now()
 		if n > 0 {
-			lastReport = time.Now()
+			lastReport = now
 			r.handleReport(buf[:n])
+		} else if now.Sub(lastReport) >= readSilenceLimit {
+			r.zeroAxes(now)
 		}
-		r.repeatHeldAxes(time.Now())
+		r.repeatHeldAxes(now)
 	}
 }
 
@@ -274,17 +273,7 @@ func (r *Reader) emitConnect() {
 func (r *Reader) emitDisconnect() {
 	now := time.Now()
 	r.mu.Lock()
-	for i := range r.lastAxes {
-		if r.lastAxes[i] != 0 {
-			r.lastAxes[i] = 0
-			r.onEvent(input.Event{
-				Time:    now,
-				Event:   input.PositionChangeAbs,
-				Control: AxisIndex(i).Control(),
-				Value:   0,
-			})
-		}
-	}
+	r.zeroAxesLocked(now)
 	for c, pressed := range r.lastButtons {
 		if pressed {
 			r.lastButtons[c] = false
@@ -304,6 +293,27 @@ func (r *Reader) emitDisconnect() {
 			Control: c,
 			Value:   0,
 		})
+	}
+}
+
+// zeroAxes sets every deflected axis to zero and emits the change.
+func (r *Reader) zeroAxes(now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.zeroAxesLocked(now)
+}
+
+func (r *Reader) zeroAxesLocked(now time.Time) {
+	for i := range r.lastAxes {
+		if r.lastAxes[i] != 0 {
+			r.lastAxes[i] = 0
+			r.onEvent(input.Event{
+				Time:    now,
+				Event:   input.PositionChangeAbs,
+				Control: AxisIndex(i).Control(),
+				Value:   0,
+			})
+		}
 	}
 }
 

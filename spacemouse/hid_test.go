@@ -123,25 +123,40 @@ func (h *quietHandle) ReadWithTimeout(buf []byte, timeout time.Duration) (int, e
 
 func (h *quietHandle) Close() error { return nil }
 
-func TestReadLoop_RepeatsAHeldAxisWhileReadsTimeOutThenDisconnects(t *testing.T) {
+func TestReadLoop_RepeatsAHeldAxisThenZeroesItAfterSilenceWithoutDisconnecting(t *testing.T) {
 	d := *LookupDevice(0x256f, 0xc63a)
 	ec := &eventCollector{}
 	r := NewReader(d, "", "", logging.NewTestLogger(t), ec.record)
 	h := &quietHandle{reports: [][]byte{deflectedReport()}}
 
-	began := time.Now()
-	r.readLoop(context.Background(), h)
-	// The loop ends when the device has been silent for readSilenceLimit.
-	test.That(t, time.Since(began), test.ShouldBeGreaterThanOrEqualTo, readSilenceLimit)
-	test.That(t, time.Since(began), test.ShouldBeLessThan, 2*readSilenceLimit)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*readSilenceLimit)
+	defer cancel()
+	r.readLoop(ctx, h)
 
 	events := ec.snapshot()
-	// The first event and a repeat about every axisRepeatInterval after it.
-	test.That(t, len(events), test.ShouldBeBetweenOrEqual, 4, 6)
+	test.That(t, len(events), test.ShouldBeGreaterThan, 0)
+	held := events[0].Value
+	test.That(t, held, test.ShouldNotEqual, 0)
+	var repeats, zeros int
 	for _, e := range events {
+		test.That(t, e.Event, test.ShouldEqual, input.PositionChangeAbs)
 		test.That(t, e.Control, test.ShouldEqual, input.AbsoluteX)
-		test.That(t, e.Value, test.ShouldEqual, events[0].Value)
+		switch e.Value {
+		case held:
+			test.That(t, zeros, test.ShouldEqual, 0)
+			repeats++
+		case 0:
+			zeros++
+		default:
+			t.Fatalf("unexpected axis value %v", e.Value)
+		}
 	}
+	// The first event and a repeat about every axisRepeatInterval until the
+	// silence limit, then one zero and nothing after it.
+	test.That(t, repeats, test.ShouldBeBetweenOrEqual, 4, 6)
+	test.That(t, zeros, test.ShouldEqual, 1)
+	axes, _ := r.Snapshot()
+	test.That(t, axes, test.ShouldResemble, [6]float64{})
 }
 
 func TestHandleReport_ButtonPressReleaseTransitions(t *testing.T) {
