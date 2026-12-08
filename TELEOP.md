@@ -321,7 +321,10 @@ When the arm refuses a move because another client's move is running, with
 the error `an actuation is already in progress`, the service does not call
 `Stop`, because a stop would end the other client's move. It records the error
 in `last_error`, stays started, and waits one second and for the input to
-return to neutral before it tries again.
+return to neutral before it tries again. The service treats the error so only
+until a reading of the arm's joint positions has shown the arm running the
+service's trajectory. After that, the move is the service's own, and the
+service calls `Stop` when the move ends with any error, this one included.
 
 ## Speed guide
 
