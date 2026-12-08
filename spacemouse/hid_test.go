@@ -1,10 +1,13 @@
 package spacemouse
 
 import (
+	"context"
 	"encoding/binary"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/sstallion/go-hid"
 
 	"go.viam.com/rdk/components/input"
 	"go.viam.com/rdk/logging"
@@ -65,40 +68,80 @@ func TestHandleReport_SameValueDoesNotRepeat(t *testing.T) {
 	test.That(t, len(events), test.ShouldEqual, 1)
 }
 
-func TestHandleReport_HeldDeflectionRepeatsAfterTheInterval(t *testing.T) {
-	d := *LookupDevice(0x256f, 0xc63a)
-	ec := &eventCollector{}
-	r := NewReader(d, "", "", logging.NewTestLogger(t), ec.record)
-
+func deflectedReport() []byte {
 	report := make([]byte, 13)
 	report[0] = 1
 	binary.LittleEndian.PutUint16(report[1:], uint16(175))
-
-	r.handleReport(report)
-	r.mu.Lock()
-	r.lastAxisAt[AxisX] = time.Now().Add(-2 * axisRepeatInterval)
-	r.mu.Unlock()
-	r.handleReport(report)
-	r.handleReport(report)
-
-	events := ec.snapshot()
-	test.That(t, len(events), test.ShouldEqual, 2)
-	test.That(t, events[1].Control, test.ShouldEqual, input.AbsoluteX)
-	test.That(t, events[1].Value, test.ShouldEqual, events[0].Value)
+	return report
 }
 
-func TestHandleReport_CenteredAxisDoesNotRepeat(t *testing.T) {
+func TestRepeatHeldAxes_RepeatsADeflectedAxisAfterTheInterval(t *testing.T) {
 	d := *LookupDevice(0x256f, 0xc63a)
 	ec := &eventCollector{}
 	r := NewReader(d, "", "", logging.NewTestLogger(t), ec.record)
 
-	report := make([]byte, 13)
-	report[0] = 1
-	r.mu.Lock()
-	r.lastAxisAt[AxisX] = time.Now().Add(-2 * axisRepeatInterval)
-	r.mu.Unlock()
-	r.handleReport(report)
+	r.handleReport(deflectedReport())
+	now := time.Now()
+	r.repeatHeldAxes(now.Add(axisRepeatInterval / 2))
+	test.That(t, len(ec.snapshot()), test.ShouldEqual, 1)
+
+	// No report has arrived since: the repeat does not depend on one.
+	r.repeatHeldAxes(now.Add(axisRepeatInterval + time.Millisecond))
+	r.repeatHeldAxes(now.Add(axisRepeatInterval + 2*time.Millisecond))
+	events := ec.snapshot()
+	test.That(t, len(events), test.ShouldEqual, 2)
+	test.That(t, events[1].Control, test.ShouldEqual, input.AbsoluteX)
+	test.That(t, events[1].Event, test.ShouldEqual, input.PositionChangeAbs)
+	test.That(t, events[1].Value, test.ShouldEqual, events[0].Value)
+}
+
+func TestRepeatHeldAxes_CenteredAxisDoesNotRepeat(t *testing.T) {
+	d := *LookupDevice(0x256f, 0xc63a)
+	ec := &eventCollector{}
+	r := NewReader(d, "", "", logging.NewTestLogger(t), ec.record)
+	r.repeatHeldAxes(time.Now().Add(time.Hour))
 	test.That(t, ec.snapshot(), test.ShouldBeEmpty)
+}
+
+// quietHandle delivers its reports and then times out on every read, as a
+// device does that has nothing to report.
+type quietHandle struct {
+	reports [][]byte
+	reads   int
+}
+
+func (h *quietHandle) ReadWithTimeout(buf []byte, timeout time.Duration) (int, error) {
+	h.reads++
+	if len(h.reports) > 0 {
+		n := copy(buf, h.reports[0])
+		h.reports = h.reports[1:]
+		return n, nil
+	}
+	time.Sleep(timeout)
+	return 0, hid.ErrTimeout
+}
+
+func (h *quietHandle) Close() error { return nil }
+
+func TestReadLoop_RepeatsAHeldAxisWhileReadsTimeOutThenDisconnects(t *testing.T) {
+	d := *LookupDevice(0x256f, 0xc63a)
+	ec := &eventCollector{}
+	r := NewReader(d, "", "", logging.NewTestLogger(t), ec.record)
+	h := &quietHandle{reports: [][]byte{deflectedReport()}}
+
+	began := time.Now()
+	r.readLoop(context.Background(), h)
+	// The loop ends when the device has been silent for readSilenceLimit.
+	test.That(t, time.Since(began), test.ShouldBeGreaterThanOrEqualTo, readSilenceLimit)
+	test.That(t, time.Since(began), test.ShouldBeLessThan, 2*readSilenceLimit)
+
+	events := ec.snapshot()
+	// The first event and a repeat about every axisRepeatInterval after it.
+	test.That(t, len(events), test.ShouldBeBetweenOrEqual, 4, 6)
+	for _, e := range events {
+		test.That(t, e.Control, test.ShouldEqual, input.AbsoluteX)
+		test.That(t, e.Value, test.ShouldEqual, events[0].Value)
+	}
 }
 
 func TestHandleReport_ButtonPressReleaseTransitions(t *testing.T) {

@@ -30,9 +30,10 @@ Config:
 Run the discovery service once to find the IDs for the device plugged in.
 Axis values are normalized to `[-1, 1]`. The controller sends a
 `PositionChangeAbs` event when an axis value changes, and repeats the value of
-an axis that is held deflected every 100 ms while the device keeps reporting.
-A consumer can therefore tell a steady hold from a device that has stopped
-reporting.
+an axis that is held deflected every 100 ms. The repeat runs on the read
+loop's clock, so a consumer can tell a steady hold from a read loop that has
+stopped. A device that sends no report for 500 ms counts as disconnected, and
+the controller then sends zero for every axis and a `Disconnect` event.
 
 ### `viam:spacemouse:discovery` (discovery service)
 
@@ -51,8 +52,8 @@ Robots arm, set `streamed` to `true`. The service then drives the arm with one
 continuous streamed move for each jog. A Universal Robots arm's config must set
 `reject_move_request_threshold_deg` for that.
 In streamed mode the service checks each step for collisions against the
-machine's frame system, and treats an input that sends no event for 300 ms as
-released.
+machine's frame system, treats an axis that sends no event for 300 ms as
+released, and starts only on the `start` command unless `auto_start` is set.
 
 See [TELEOP.md](TELEOP.md) for config, tuning, streamed mode, and a speed-knob
 table (careful alignment vs. general vs. rapid repositioning).
