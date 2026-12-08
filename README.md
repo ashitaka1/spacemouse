@@ -34,6 +34,9 @@ an axis that is held deflected every 100 ms. The repeat runs on the read
 loop's clock, so a consumer can tell a steady hold from a read loop that has
 stopped. A device that sends no report for 500 ms counts as disconnected, and
 the controller then sends zero for every axis and a `Disconnect` event.
+The controller retries a device that it cannot open every 250 ms. It logs a
+warning for each new error, not for each retry, and logs at info level when the
+device opens after a failure.
 
 ### `viam:spacemouse:discovery` (discovery service)
 
