@@ -278,6 +278,7 @@ func (j *jog) tickStreamed() {
 	s := &streamSession{cancel: cancel, done: make(chan struct{})}
 	j.moveMu.Lock()
 	j.session = s
+	j.lastError = ""
 	j.moveMu.Unlock()
 
 	j.wg.Add(1)

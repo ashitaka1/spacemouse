@@ -78,11 +78,22 @@ is deflected: the arm moves only after every axis has been inside the deadband.
 | `{"command": "status"}`   | No change.                                                               |
 
 Each returns `{"running": bool, "velocities": {...}}`. In streamed mode the
-result also has `last_error`, the error of the last failed move, until the next
-`start`, and `collision_check`: `"off"`, `"no move yet"`, or the numbers of
-geometries that the check of the last move found, as
-`{"arm_geometries": n, "fixed_geometries": n}`. Repeating `start` or `stop` is a no-op. A command map with no `command` key returns
-`{"velocities": {...}}`.
+result also has:
+
+- `last_error`, the error of the last failed move. The service clears it when
+  the next move starts, and on `start`.
+- `waiting_for_neutral`, which is `true` while the service is started and,
+  after a failed move, waits for the one-second cooldown or for every axis to
+  return inside the deadband before it starts another move. A UI can show "a
+  move failed; return the input to center" while it is `true`. After a failure
+  that stopped the service, `running` is `false`, and the user has to send
+  `start`.
+- `collision_check`: `"off"`, `"no move yet"`, or the numbers of geometries
+  that the check of the last move found, as
+  `{"arm_geometries": n, "fixed_geometries": n}`.
+
+Repeating `start` or `stop` is a no-op. A command map with no `command` key
+returns `{"velocities": {...}}`.
 
 The engaged state lives only in the running service. Any reconfigure of the
 jog service or of its dependencies rebuilds it, and it comes back in the state

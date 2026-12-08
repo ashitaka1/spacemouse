@@ -868,19 +868,27 @@ func TestStreamed_ArmBusyWithAnotherMoveIsNotStopped(t *testing.T) {
 	test.That(t, status["running"], test.ShouldEqual, true)
 	test.That(t, status["last_error"], test.ShouldContainSubstring, "an actuation is already in progress")
 	test.That(t, status["last_error"], test.ShouldContainSubstring, "was not stopped")
+	test.That(t, status["waiting_for_neutral"], test.ShouldEqual, true)
 
 	// The deflection is still held, so the end of the cooldown moves nothing.
 	endCooldown(j)
 	j.tick()
 	time.Sleep(50 * time.Millisecond)
 	test.That(t, streamCount(a), test.ShouldEqual, 1)
+	test.That(t, j.status()["waiting_for_neutral"], test.ShouldEqual, true)
 
+	// Neutral input ends the wait; the error stays until the next move starts.
 	in.fire(input.AbsoluteX, input.PositionChangeAbs, 0)
 	j.tick()
+	status = j.status()
+	test.That(t, status["waiting_for_neutral"], test.ShouldEqual, false)
+	test.That(t, status["last_error"], test.ShouldNotBeNil)
+
 	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
 	j.tick()
 	a.waitForStream(t)
 	test.That(t, streamCount(a), test.ShouldEqual, 2)
+	test.That(t, j.status()["last_error"], test.ShouldBeNil)
 }
 
 func TestStreamed_ArmBusyAfterRunningTheStreamIsStopped(t *testing.T) {
