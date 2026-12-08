@@ -342,6 +342,14 @@ refusal arrives. When a move fails in its first 200 ms for any reason, the
 service therefore waits for the rest of those 200 ms for a refusal before it
 calls `Stop`.
 
+A move that ends before the arm has received any of its trajectory points ran
+nothing of the service's, so the service never calls `Stop` for it, and treats
+the error above as a refusal whenever it arrives. The 200 ms assume a round
+trip to the arm well under that. Over a slower link, such as a remote part
+reached over WebRTC, a refusal that arrives after the arm has received points
+is taken for a failure of the service's own move, and the stop then ends the
+other client's move.
+
 ## Speed guide
 
 | use case              | `translation_mm_per_sec` | `rotation_deg_per_sec` |
