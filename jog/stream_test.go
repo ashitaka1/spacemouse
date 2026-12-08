@@ -349,6 +349,10 @@ type streamArm struct {
 	faults  []error
 	stops   int
 	failAt  int
+	// When set, the arm refuses the next stream with this error after its
+	// first batch, without moving, as an arm does while another client's
+	// move is running.
+	refuseErr error
 	// Share of real time at which the arm executes a trajectory.
 	speed float64
 	// The most trajectory time that the arm has held unexecuted.
@@ -461,6 +465,11 @@ func (a *streamArm) runStream(
 				return nil
 			}
 			a.mu.Lock()
+			if refuseErr := a.refuseErr; refuseErr != nil {
+				a.refuseErr = nil
+				a.mu.Unlock()
+				return refuseErr
+			}
 			if len(a.streams[index]) == 0 {
 				first := batch[0]
 				for i := range a.joints {
@@ -812,6 +821,37 @@ func TestStreamed_ArmFaultStopsTheArmAndLeavesTheServiceStarted(t *testing.T) {
 
 	// Back to neutral, then deflected again: the arm moves without a start
 	// command.
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 0)
+	j.tick()
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	test.That(t, streamCount(a), test.ShouldEqual, 2)
+}
+
+func TestStreamed_ArmBusyWithAnotherMoveIsNotStopped(t *testing.T) {
+	j, a, in := streamedJog(t, nil)
+	a.mu.Lock()
+	a.refuseErr = errors.New("rpc error: code = Internal desc = an actuation is already in progress")
+	a.mu.Unlock()
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	waitForNoSession(t, j)
+
+	_, _, stops, _ := a.snapshot()
+	test.That(t, stops, test.ShouldEqual, 0)
+	status := j.status()
+	test.That(t, status["running"], test.ShouldEqual, true)
+	test.That(t, status["last_error"], test.ShouldContainSubstring, "an actuation is already in progress")
+	test.That(t, status["last_error"], test.ShouldNotContainSubstring, "the arm was stopped")
+
+	// The deflection is still held, so the end of the cooldown moves nothing.
+	endCooldown(j)
+	j.tick()
+	time.Sleep(50 * time.Millisecond)
+	test.That(t, streamCount(a), test.ShouldEqual, 1)
+
 	in.fire(input.AbsoluteX, input.PositionChangeAbs, 0)
 	j.tick()
 	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)

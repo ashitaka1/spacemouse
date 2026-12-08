@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/golang/geo/r3"
@@ -284,7 +285,11 @@ func (j *jog) tickStreamed() {
 		defer j.wg.Done()
 		defer cancel()
 		err := j.runStream(ctx, planner)
-		if err != nil {
+		var busy *armBusyError
+		switch {
+		case errors.As(err, &busy):
+			j.sessionFailed(fmt.Errorf("streamed move not started: %w", err), false)
+		case err != nil:
 			// The arm ends the stream itself when something bumps it. The
 			// operator is at the controls, so the service stays started and
 			// the next move begins once the input has been neutral.
@@ -507,7 +512,9 @@ func (a *armProgress) observe(sample jointSample) float64 {
 // with points up to streamRunway ahead of the trajectory time that the arm has
 // reached, including while the arm holds still. It closes the stream once the
 // input is idle and the trajectory is at rest. When runStream returns an error
-// it has stopped the arm.
+// it has stopped the arm, unless the error is an armBusyError: the arm then
+// refused the move because another client is moving it, and a stop would
+// cancel that client's move.
 //
 // An arm that runs slower than the trajectory's clock, as a Universal Robots
 // arm does with its speed slider below 100%, executes every point late. If
@@ -558,6 +565,12 @@ func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 		}
 	}
 	defer func() {
+		var busy *armBusyError
+		if errors.As(err, &busy) {
+			close(batches)
+			j.awaitCancelled(rpcDone, "streamed move")
+			return
+		}
 		if err != nil {
 			stopArm()
 			close(batches)
@@ -567,7 +580,9 @@ func (j *jog) runStream(ctx context.Context, p *streamPlanner) (err error) {
 		close(batches)
 		select {
 		case <-rpcDone:
-			if rpcErr != nil {
+			if refused(rpcErr) {
+				err = &armBusyError{rpcErr: rpcErr}
+			} else if rpcErr != nil {
 				err = fmt.Errorf("arm did not finish the stream: %w", rpcErr)
 				stopArm()
 			}
@@ -709,7 +724,32 @@ func (e *armEndedError) Error() string {
 
 func (e *armEndedError) Unwrap() error { return e.rpcErr }
 
+// armBusyError reports that the arm refused a streamed move because another
+// command was already moving it.
+type armBusyError struct{ rpcErr error }
+
+func (e *armBusyError) Error() string {
+	return "the arm is busy with another move: " + e.rpcErr.Error()
+}
+
+func (e *armBusyError) Unwrap() error { return e.rpcErr }
+
+// actuationInProgress is the message of the error, gRPC status Internal, with
+// which the arm refuses a move while another client's move is running. The
+// message is the only part of the error that identifies the refusal.
+const actuationInProgress = "an actuation is already in progress"
+
+// refused reports whether the arm ended the stream because another client's
+// move was running. The arm then never ran the stream, so the move that a stop
+// would end is the other client's.
+func refused(rpcErr error) bool {
+	return rpcErr != nil && strings.Contains(rpcErr.Error(), actuationInProgress)
+}
+
 func endedEarly(rpcErr error) error {
+	if refused(rpcErr) {
+		return &armBusyError{rpcErr: rpcErr}
+	}
 	return &armEndedError{rpcErr: rpcErr}
 }
 

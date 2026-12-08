@@ -313,6 +313,12 @@ When a move cannot start, for example because the arm's joint positions cannot
 be read, the service stays started. It waits one second and for the input to
 return to neutral before it tries again.
 
+When the arm refuses a move because another client's move is running, with
+the error `an actuation is already in progress`, the service does not call
+`Stop`, because a stop would end the other client's move. It records the error
+in `last_error`, stays started, and waits one second and for the input to
+return to neutral before it tries again.
+
 ## Speed guide
 
 | use case              | `translation_mm_per_sec` | `rotation_deg_per_sec` |
