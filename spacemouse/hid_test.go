@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"sync"
 	"testing"
+	"time"
 
 	"go.viam.com/rdk/components/input"
 	"go.viam.com/rdk/logging"
@@ -62,6 +63,42 @@ func TestHandleReport_SameValueDoesNotRepeat(t *testing.T) {
 
 	events := ec.snapshot()
 	test.That(t, len(events), test.ShouldEqual, 1)
+}
+
+func TestHandleReport_HeldDeflectionRepeatsAfterTheInterval(t *testing.T) {
+	d := *LookupDevice(0x256f, 0xc63a)
+	ec := &eventCollector{}
+	r := NewReader(d, "", "", logging.NewTestLogger(t), ec.record)
+
+	report := make([]byte, 13)
+	report[0] = 1
+	binary.LittleEndian.PutUint16(report[1:], uint16(175))
+
+	r.handleReport(report)
+	r.mu.Lock()
+	r.lastAxisAt[AxisX] = time.Now().Add(-2 * axisRepeatInterval)
+	r.mu.Unlock()
+	r.handleReport(report)
+	r.handleReport(report)
+
+	events := ec.snapshot()
+	test.That(t, len(events), test.ShouldEqual, 2)
+	test.That(t, events[1].Control, test.ShouldEqual, input.AbsoluteX)
+	test.That(t, events[1].Value, test.ShouldEqual, events[0].Value)
+}
+
+func TestHandleReport_CenteredAxisDoesNotRepeat(t *testing.T) {
+	d := *LookupDevice(0x256f, 0xc63a)
+	ec := &eventCollector{}
+	r := NewReader(d, "", "", logging.NewTestLogger(t), ec.record)
+
+	report := make([]byte, 13)
+	report[0] = 1
+	r.mu.Lock()
+	r.lastAxisAt[AxisX] = time.Now().Add(-2 * axisRepeatInterval)
+	r.mu.Unlock()
+	r.handleReport(report)
+	test.That(t, ec.snapshot(), test.ShouldBeEmpty)
 }
 
 func TestHandleReport_ButtonPressReleaseTransitions(t *testing.T) {
