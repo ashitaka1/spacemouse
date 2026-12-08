@@ -42,8 +42,13 @@ Jogs an arm's end effector from a 6-axis input_controller via the motion
 service's teleop pipeline. TCP speed is bounded directly by
 `translation_mm_per_sec` and `rotation_deg_per_sec`.
 
-See [TELEOP.md](TELEOP.md) for config, tuning, and a speed-knob table
-(careful alignment vs. general vs. rapid repositioning).
+For an arm that stops between the teleop pipeline's moves, such as a Universal
+Robots arm, set `streamed` to `true`. The service then drives the arm with one
+continuous streamed move for each jog. A Universal Robots arm's config must set
+`reject_move_request_threshold_deg` for that.
+
+See [TELEOP.md](TELEOP.md) for config, tuning, streamed mode, and a speed-knob
+table (careful alignment vs. general vs. rapid repositioning).
 
 ## Host setup
 

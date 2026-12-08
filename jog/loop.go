@@ -98,6 +98,10 @@ func (j *jog) tick() {
 	if !j.engaged.Load() {
 		return
 	}
+	if j.streamed {
+		j.tickStreamed()
+		return
+	}
 
 	vel := j.currentVelocities()
 	above := j.anyAxisAboveDeadband(vel)

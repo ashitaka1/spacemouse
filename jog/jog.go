@@ -62,6 +62,14 @@ type Config struct {
 	TickHz                *float64 `json:"tick_hz,omitempty"`
 	MaxJointVelDegsPerSec *float64 `json:"max_joint_vel_degs_per_sec,omitempty"`
 	AutoStart             *bool    `json:"auto_start,omitempty"`
+
+	// Streamed selects driving the arm with one continuous streamed move per
+	// jog instead of the motion service's teleop pipeline.
+	Streamed                       *bool    `json:"streamed,omitempty"`
+	StreamedMaxJointVelDegsPerSec  *float64 `json:"streamed_max_joint_vel_degs_per_sec,omitempty"`
+	StreamedMaxJointAccDegsPerSec2 *float64 `json:"streamed_max_joint_acc_degs_per_sec2,omitempty"`
+	StreamedRunwayMs               *float64 `json:"streamed_runway_ms,omitempty"`
+	StreamedMaxLagMs               *float64 `json:"streamed_max_lag_ms,omitempty"`
 }
 
 // Validate returns the deps the service requires.
@@ -71,6 +79,19 @@ func (c *Config) Validate(path string) ([]string, []string, error) {
 	}
 	if c.InputName == "" {
 		return nil, nil, resource.NewConfigValidationFieldRequiredError(path, "input_controller")
+	}
+	for name, value := range map[string]*float64{
+		"streamed_max_joint_vel_degs_per_sec":  c.StreamedMaxJointVelDegsPerSec,
+		"streamed_max_joint_acc_degs_per_sec2": c.StreamedMaxJointAccDegsPerSec2,
+		"streamed_max_lag_ms":                  c.StreamedMaxLagMs,
+	} {
+		if value != nil && *value <= 0 {
+			return nil, nil, resource.NewConfigValidationError(path, fmt.Errorf("%s must be positive", name))
+		}
+	}
+	if c.StreamedRunwayMs != nil && *c.StreamedRunwayMs < minStreamedRunwayMs {
+		return nil, nil, resource.NewConfigValidationError(path,
+			fmt.Errorf("streamed_runway_ms must be at least %v", minStreamedRunwayMs))
 	}
 	motionName := c.MotionName
 	if motionName == "" {
@@ -132,6 +153,15 @@ type jog struct {
 	// and reopen on the next active tick.
 	pipelineOpen atomic.Bool
 
+	// streamed selects the streamed path in stream.go. session is the running
+	// streamed move, guarded by moveMu.
+	streamed         bool
+	streamVelMaxRads float64
+	streamAccMaxRads float64
+	streamRunway     time.Duration
+	streamMaxLag     time.Duration
+	session          *streamSession
+
 	moveMu       sync.Mutex
 	moving       bool
 	lastSentPose spatialmath.Pose
@@ -190,23 +220,33 @@ func newJog(
 		gripperButton = defaultGripperButton
 	}
 
+	streamVelMaxDegs := firstNonNil(cfg.StreamedMaxJointVelDegsPerSec, defaultStreamedMaxJointVelDegsPerSec)
+	streamAccMaxDegs := firstNonNil(cfg.StreamedMaxJointAccDegsPerSec2, defaultStreamedMaxJointAccDegsPerSec2)
+	streamRunwayMs := firstNonNil(cfg.StreamedRunwayMs, defaultStreamedRunwayMs)
+	streamMaxLagMs := firstNonNil(cfg.StreamedMaxLagMs, defaultStreamedMaxLagMs)
+
 	cancelCtx, cancelFunc := context.WithCancel(context.Background())
 	j := &jog{
-		Named:           conf.ResourceName().AsNamed(),
-		logger:          logger,
-		arm:             armRes,
-		armName:         cfg.ArmName,
-		motionSvc:       motionSvc,
-		kinematic:       kinematic,
-		gripper:         gripperRes,
-		gripperButton:   input.Control(gripperButton),
-		deadband:        firstNonNil(cfg.Deadband, defaultDeadband),
-		transPerSec:     firstNonNil(cfg.TranslationMMPerSec, defaultTranslationMMPerSec),
-		rotPerSec:       firstNonNil(cfg.RotationDegPerSec, defaultRotationDegPerSec),
-		tickInterval:    tickInterval(firstNonNil(cfg.TickHz, defaultTickHz)),
-		maxJointVelRads: utils.DegToRad(firstNonNil(cfg.MaxJointVelDegsPerSec, defaultMaxJointVelDegsPerSec)),
-		cancelCtx:       cancelCtx,
-		cancelFunc:      cancelFunc,
+		Named:            conf.ResourceName().AsNamed(),
+		logger:           logger,
+		arm:              armRes,
+		armName:          cfg.ArmName,
+		motionSvc:        motionSvc,
+		kinematic:        kinematic,
+		gripper:          gripperRes,
+		gripperButton:    input.Control(gripperButton),
+		deadband:         firstNonNil(cfg.Deadband, defaultDeadband),
+		transPerSec:      firstNonNil(cfg.TranslationMMPerSec, defaultTranslationMMPerSec),
+		rotPerSec:        firstNonNil(cfg.RotationDegPerSec, defaultRotationDegPerSec),
+		tickInterval:     tickInterval(firstNonNil(cfg.TickHz, defaultTickHz)),
+		maxJointVelRads:  utils.DegToRad(firstNonNil(cfg.MaxJointVelDegsPerSec, defaultMaxJointVelDegsPerSec)),
+		streamed:         firstNonNil(cfg.Streamed, false),
+		streamVelMaxRads: utils.DegToRad(streamVelMaxDegs),
+		streamAccMaxRads: utils.DegToRad(streamAccMaxDegs),
+		streamRunway:     time.Duration(streamRunwayMs * float64(time.Millisecond)),
+		streamMaxLag:     time.Duration(streamMaxLagMs * float64(time.Millisecond)),
+		cancelCtx:        cancelCtx,
+		cancelFunc:       cancelFunc,
 	}
 	j.engaged.Store(firstNonNil(cfg.AutoStart, true))
 
@@ -215,7 +255,7 @@ func newJog(
 		return nil, fmt.Errorf("subscribe to input_controller: %w", err)
 	}
 
-	if j.engaged.Load() {
+	if j.engaged.Load() && !j.streamed {
 		if err := j.openPipeline(ctx); err != nil {
 			cancelFunc()
 			return nil, fmt.Errorf("open pipeline: %w", err)
@@ -232,6 +272,7 @@ func newJog(
 		"tick_interval_ms", j.tickInterval.Milliseconds(),
 		"translation_mm_per_sec", j.transPerSec,
 		"rotation_deg_per_sec", j.rotPerSec,
+		"streamed", j.streamed,
 		"engaged", j.engaged.Load(),
 	)
 	return j, nil
@@ -327,6 +368,11 @@ func (j *jog) stop(ctx context.Context) {
 	defer j.engageMu.Unlock()
 	j.engaged.Store(false)
 
+	if j.streamed {
+		j.stopStream(ctx)
+		return
+	}
+
 	j.moveMu.Lock()
 	wasMoving := j.moving
 	j.moving = false
@@ -360,6 +406,9 @@ func (j *jog) velocityMap() map[string]float64 {
 }
 
 func (j *jog) Close(ctx context.Context) error {
+	if j.streamed {
+		j.stop(ctx)
+	}
 	j.cancelFunc()
 	j.wg.Wait()
 	if j.pipelineOpen.Load() {
