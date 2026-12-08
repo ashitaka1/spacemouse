@@ -1,9 +1,9 @@
 {
   "$schema": "https://dl.viam.dev/module.schema.json",
-  "module_id": "viam:spacemouse",
-  "visibility": "public",
-  "url": "https://github.com/viam-labs/spacemouse",
-  "description": "3Dconnexion SpaceMouse support as a Viam input_controller plus a discovery service.",
+  "module_id": "viamdemo:spacemouse",
+  "visibility": "private",
+  "url": "https://github.com/ashitaka1/spacemouse",
+  "description": "3Dconnexion SpaceMouse support with streamed jog, from the ashitaka1/spacemouse fork's streamed-jog branch, for the industrial automation demo.",
   "models": [
     {
       "api": "rdk:component:input_controller",
@@ -27,15 +27,12 @@
   "applications": null,
   "markdown_link": "README.md",
   "entrypoint": "bin/spacemouse",
-  "first_run": "first_run.sh",
   "build": {
     "build": "make module.tar.gz",
     "setup": "make setup",
     "path": "module.tar.gz",
     "arch": [
-      "linux/amd64",
-      "linux/arm64",
-      "darwin/arm64"
+      "linux/amd64"
     ]
   }
 }
