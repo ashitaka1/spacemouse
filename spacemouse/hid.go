@@ -15,10 +15,19 @@ import (
 // would apply, so we don't re-emit when the user holds a steady deflection.
 const axisEpsilon = 1.0 / 350.0
 
-// While an axis is deflected and its value does not change, the reader repeats
-// the value this often, so that a consumer can tell a steady hold from a
-// reader or device that has stopped reporting.
-const axisRepeatInterval = 100 * time.Millisecond
+const (
+	// While an axis is deflected and its value does not change, the reader
+	// repeats the value this often, so that a consumer can tell a steady hold
+	// from a reader that has stopped. The repeat runs on the read loop's
+	// clock, not on the device's reports, so it shows that the loop is
+	// running and that reads return.
+	axisRepeatInterval = 100 * time.Millisecond
+	// How long one read waits for a report. It is shorter than
+	// axisRepeatInterval so that the loop comes round in time to repeat.
+	readPollInterval = 50 * time.Millisecond
+	// A device that sends no report for this long counts as disconnected.
+	readSilenceLimit = 500 * time.Millisecond
+)
 
 // Reader runs the HID I/O loop for a single SpaceMouse device.
 type Reader struct {
@@ -138,11 +147,16 @@ func (r *Reader) closeHandle() {
 
 func (r *Reader) readLoop(ctx context.Context, h hidHandle) {
 	buf := make([]byte, 64)
+	lastReport := time.Now()
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		n, err := h.ReadWithTimeout(buf, 500*time.Millisecond)
+		n, err := h.ReadWithTimeout(buf, readPollInterval)
+		if errors.Is(err, hid.ErrTimeout) && time.Since(lastReport) < readSilenceLimit {
+			r.repeatHeldAxes(time.Now())
+			continue
+		}
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				return
@@ -154,10 +168,33 @@ func (r *Reader) readLoop(ctx context.Context, h hidHandle) {
 			r.logger.CDebugw(ctx, "hid read error, treating as disconnect", "device", r.dev.Name, "err", err)
 			return
 		}
-		if n <= 0 {
-			continue
+		if n > 0 {
+			lastReport = time.Now()
+			r.handleReport(buf[:n])
 		}
-		r.handleReport(buf[:n])
+		r.repeatHeldAxes(time.Now())
+	}
+}
+
+// repeatHeldAxes emits again the value of every deflected axis whose last
+// event is at least axisRepeatInterval old.
+func (r *Reader) repeatHeldAxes(now time.Time) {
+	for axis := AxisX; axis <= AxisRZ; axis++ {
+		r.mu.Lock()
+		v := r.lastAxes[axis]
+		due := v != 0 && now.Sub(r.lastAxisAt[axis]) >= axisRepeatInterval
+		if due {
+			r.lastAxisAt[axis] = now
+		}
+		r.mu.Unlock()
+		if due {
+			r.onEvent(input.Event{
+				Time:    now,
+				Event:   input.PositionChangeAbs,
+				Control: axis.Control(),
+				Value:   v,
+			})
+		}
 	}
 }
 
@@ -175,11 +212,8 @@ func (r *Reader) handleReport(report []byte) {
 		r.mu.Lock()
 		prev := r.lastAxes[axis]
 		if abs(v-prev) < axisEpsilon {
-			if prev == 0 || now.Sub(r.lastAxisAt[axis]) < axisRepeatInterval {
-				r.mu.Unlock()
-				continue
-			}
-			v = prev
+			r.mu.Unlock()
+			continue
 		}
 		r.lastAxes[axis] = v
 		r.lastAxisAt[axis] = now
