@@ -15,6 +15,11 @@ import (
 // would apply, so we don't re-emit when the user holds a steady deflection.
 const axisEpsilon = 1.0 / 350.0
 
+// While an axis is deflected and its value does not change, the reader repeats
+// the value this often, so that a consumer can tell a steady hold from a
+// reader or device that has stopped reporting.
+const axisRepeatInterval = 100 * time.Millisecond
+
 // Reader runs the HID I/O loop for a single SpaceMouse device.
 type Reader struct {
 	dev     Device
@@ -27,6 +32,7 @@ type Reader struct {
 	hidDev      hidHandle
 	connected   bool
 	lastAxes    [6]float64
+	lastAxisAt  [6]time.Time
 	lastButtons map[input.Control]bool
 }
 
@@ -169,10 +175,14 @@ func (r *Reader) handleReport(report []byte) {
 		r.mu.Lock()
 		prev := r.lastAxes[axis]
 		if abs(v-prev) < axisEpsilon {
-			r.mu.Unlock()
-			continue
+			if prev == 0 || now.Sub(r.lastAxisAt[axis]) < axisRepeatInterval {
+				r.mu.Unlock()
+				continue
+			}
+			v = prev
 		}
 		r.lastAxes[axis] = v
+		r.lastAxisAt[axis] = now
 		r.mu.Unlock()
 		r.onEvent(input.Event{
 			Time:    now,
