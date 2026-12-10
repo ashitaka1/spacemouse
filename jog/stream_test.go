@@ -364,6 +364,10 @@ type streamArm struct {
 	// when the stream is closed, refuses it with this error, as an arm does
 	// whose refusal arrives after a short stream has been closed.
 	refuseAtClose error
+	// When set, the arm runs the next stream as usual and, when the stream
+	// is closed, ends it with this error, as an arm does that rejects the
+	// stream after running it.
+	failAtClose error
 	// When set, another client's move holds the arm: on the next stream's
 	// first batch the arm moves joint 0 by otherMoveRads, and it refuses the
 	// stream with refuseErr after otherMoveRefuseAfter, or with refuseErr as
@@ -506,9 +510,13 @@ func (a *streamArm) runStream(
 					}
 				}
 				a.mu.Lock()
-				a.closed++
+				failAtClose := a.failAtClose
+				a.failAtClose = nil
+				if failAtClose == nil {
+					a.closed++
+				}
 				a.mu.Unlock()
-				return nil
+				return failAtClose
 			}
 			a.mu.Lock()
 			if a.otherMoveRads != 0 || a.otherMoveRefuseAfter != 0 {
@@ -921,6 +929,26 @@ func TestStreamed_ArmThatRejectsTheStreamsLimitsNamesTheSettings(t *testing.T) {
 	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
 	j.tick()
 	a.waitForStream(t)
+	waitForNoSession(t, j)
+
+	lastError, _ := j.status()["last_error"].(string)
+	test.That(t, lastError, test.ShouldContainSubstring, "exceeds limit 45.45")
+	test.That(t, lastError, test.ShouldContainSubstring, "streamed_max_joint_acc_degs_per_sec2 (now 60)")
+	test.That(t, lastError, test.ShouldContainSubstring, "acceleration_degs_per_sec2")
+}
+
+// The arm's rejection can arrive after the service has closed the stream, as
+// the answer to the close; the reason still names the settings.
+func TestStreamed_ArmThatRejectsTheStreamsLimitsAfterTheCloseNamesTheSettings(t *testing.T) {
+	j, a, in := streamedJog(t, nil)
+	a.mu.Lock()
+	a.failAtClose = status.Error(codes.InvalidArgument, "joint 3 acceleration -58.8 exceeds limit 45.45")
+	a.mu.Unlock()
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	time.Sleep(100 * time.Millisecond)
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 0)
 	waitForNoSession(t, j)
 
 	lastError, _ := j.status()["last_error"].(string)

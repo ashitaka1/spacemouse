@@ -314,10 +314,10 @@ func (j *jog) tickStreamed() {
 			// The arm ends the stream itself when something bumps it. The
 			// operator is at the controls, so the service stays started and
 			// the next move begins once the input has been neutral.
-			var ended *armEndedError
-			if errors.As(err, &ended) && rejectedAsInvalid(ended.rpcErr) {
+			if rejectedAsInvalid(err) {
 				err = fmt.Errorf("%w; %s", err, j.limitsHint())
 			}
+			var ended *armEndedError
 			j.sessionFailed(fmt.Errorf("streamed move failed; the arm was stopped: %w", err), !errors.As(err, &ended))
 		}
 		j.moveMu.Lock()
@@ -825,22 +825,21 @@ func (e *armBusyError) Unwrap() error { return e.rpcErr }
 // module (raised upstream: pending).
 const actuationInProgress = "an actuation is already in progress"
 
-// refused reports whether the error says that the arm refused a move because
-// another client's move was running.
-// rejectedAsInvalid reports whether the arm rejected the stream as invalid.
-// A UR arm does so when a point of the stream needs a joint speed or
-// acceleration past the arm's own limits, which it does not report.
-func rejectedAsInvalid(rpcErr error) bool {
-	return rpcErr != nil && status.Code(rpcErr) == codes.InvalidArgument
+// rejectedAsInvalid reports whether the arm rejected the stream as invalid,
+// as a UR arm does when the stream exceeds its speed or acceleration limits.
+// The arm reports no limits to clamp to (raised upstream:
+// https://github.com/viam-modules/universal-robots/issues/255).
+func rejectedAsInvalid(err error) bool {
+	return err != nil && status.Code(err) == codes.InvalidArgument
 }
 
-// limitsHint names the service's streamed limits and the arm's settings that
-// they must stay under.
 func (j *jog) limitsHint() string {
 	return fmt.Sprintf("the arm rejects a stream whose joint speed or acceleration exceeds its own limits, so set streamed_max_joint_vel_degs_per_sec (now %.0f) and streamed_max_joint_acc_degs_per_sec2 (now %.0f) below the arm's speed_degs_per_sec and acceleration_degs_per_sec2",
 		utils.RadToDeg(j.streamVelMaxRads), utils.RadToDeg(j.streamAccMaxRads))
 }
 
+// refused reports whether the error says that the arm refused a move because
+// another client's move was running.
 func refused(rpcErr error) bool {
 	return rpcErr != nil && strings.Contains(rpcErr.Error(), actuationInProgress)
 }
