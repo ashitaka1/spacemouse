@@ -66,24 +66,28 @@ func (s *service) DiscoverResources(_ context.Context, _ map[string]any) ([]reso
 
 	configs := make([]resource.Config, 0, len(devices))
 	for _, inst := range devices {
-		attrs := map[string]any{
-			"vendor_id":  fmt.Sprintf("%04x", inst.Device.VendorID),
-			"product_id": fmt.Sprintf("%04x", inst.Device.ProductID),
-		}
-		if inst.SerialNumber != "" {
-			attrs["serial"] = inst.SerialNumber
-		}
-		if inst.Path != "" {
-			attrs["device_path"] = inst.Path
-		}
-		configs = append(configs, resource.Config{
-			Name:       suggestedName(inst),
-			API:        input.API,
-			Model:      spacemouse.Model,
-			Attributes: attrs,
-		})
+		configs = append(configs, suggestedConfig(inst))
 	}
 	return configs, nil
+}
+
+// suggestedConfig identifies the device by its IDs and serial, not by its
+// path, because the OS numbers paths such as /dev/hidraw0 again when the
+// device or the host restarts.
+func suggestedConfig(inst spacemouse.DeviceInstance) resource.Config {
+	attrs := map[string]any{
+		"vendor_id":  fmt.Sprintf("%04x", inst.Device.VendorID),
+		"product_id": fmt.Sprintf("%04x", inst.Device.ProductID),
+	}
+	if inst.SerialNumber != "" {
+		attrs["serial"] = inst.SerialNumber
+	}
+	return resource.Config{
+		Name:       suggestedName(inst),
+		API:        input.API,
+		Model:      spacemouse.Model,
+		Attributes: attrs,
+	}
 }
 
 func suggestedName(inst spacemouse.DeviceInstance) string {

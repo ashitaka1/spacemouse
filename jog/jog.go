@@ -464,6 +464,8 @@ func (j *jog) status() map[string]interface{} {
 		status["last_error"] = j.lastError
 	}
 	if j.streamed {
+		status["waiting_for_neutral"] = j.engaged.Load() && j.lastError != "" &&
+			(j.needNeutral || time.Now().Before(j.errorUntil))
 		switch {
 		case j.frameSystem == nil:
 			status["collision_check"] = "off"

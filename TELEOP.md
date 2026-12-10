@@ -78,11 +78,22 @@ is deflected: the arm moves only after every axis has been inside the deadband.
 | `{"command": "status"}`   | No change.                                                               |
 
 Each returns `{"running": bool, "velocities": {...}}`. In streamed mode the
-result also has `last_error`, the error of the last failed move, until the next
-`start`, and `collision_check`: `"off"`, `"no move yet"`, or the numbers of
-geometries that the check of the last move found, as
-`{"arm_geometries": n, "fixed_geometries": n}`. Repeating `start` or `stop` is a no-op. A command map with no `command` key returns
-`{"velocities": {...}}`.
+result also has:
+
+- `last_error`, the error of the last failed move. The service clears it when
+  the next move starts, and on `start`.
+- `waiting_for_neutral`, which is `true` while the service is started and,
+  after a failed move, waits for the one-second cooldown or for every axis to
+  return inside the deadband before it starts another move. A UI can show "a
+  move failed; return the input to center" while it is `true`. After a failure
+  that stopped the service, `running` is `false`, and the user has to send
+  `start`.
+- `collision_check`: `"off"`, `"no move yet"`, or the numbers of geometries
+  that the check of the last move found, as
+  `{"arm_geometries": n, "fixed_geometries": n}`.
+
+Repeating `start` or `stop` is a no-op. A command map with no `command` key
+returns `{"velocities": {...}}`.
 
 The engaged state lives only in the running service. Any reconfigure of the
 jog service or of its dependencies rebuilds it, and it comes back in the state
@@ -302,16 +313,42 @@ The service ends the move and calls `Stop` on the arm when:
   longer than 350 ms.
 
 The service calls `Stop` before it waits for the streamed call to return, and
-it waits no longer than 2 s for that. It then stops as if it had received the
-`stop` command: `status`
-reports `"running": false` and the error in `last_error`, and the service logs
-the error. The arm moves again only after the `start` command, and only after
-every axis of the input has been back inside the deadband. A deflection that
-the user has held through the failure moves nothing.
+it waits no longer than 2 s for that. `status` then reports the error in
+`last_error`, and the service logs it. When the arm reported the error, the
+service stays started, because the arm also ends a move when something bumps
+it, and the user is at the controls. The arm moves again after one second,
+once every axis of the input has been back inside the deadband. After any
+other failure the service stops as if it had received the `stop` command:
+`status` reports `"running": false`, and the arm moves again only after the
+`start` command and only after every axis has been back inside the deadband.
+Either way, a deflection that the user has held through the failure moves
+nothing.
 
 When a move cannot start, for example because the arm's joint positions cannot
 be read, the service stays started. It waits one second and for the input to
 return to neutral before it tries again.
+
+When the arm refuses a move because another client's move is running, with
+the error `an actuation is already in progress`, the service does not call
+`Stop`, because a stop would end the other client's move. It records the error
+in `last_error`, stays started, and waits one second and for the input to
+return to neutral before it tries again. The arm refuses within a round trip
+of the start of the move, so the service treats the error so only when the
+arm ends the move within 200 ms of the first trajectory point. A move that the
+arm has kept open longer is the service's own, and the service calls `Stop`
+when it ends with any error, this one included. Another client's move also
+moves the arm, so the service can see the arm off its trajectory before the
+refusal arrives. When a move fails in its first 200 ms for any reason, the
+service therefore waits for the rest of those 200 ms for a refusal before it
+calls `Stop`.
+
+A move that ends before the arm has received any of its trajectory points ran
+nothing of the service's, so the service never calls `Stop` for it, and treats
+the error above as a refusal whenever it arrives. The 200 ms assume a round
+trip to the arm well under that. Over a slower link, such as a remote part
+reached over WebRTC, a refusal that arrives after the arm has received points
+is taken for a failure of the service's own move, and the stop then ends the
+other client's move.
 
 ## Speed guide
 
