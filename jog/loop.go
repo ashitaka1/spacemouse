@@ -9,6 +9,7 @@ import (
 
 	"go.viam.com/rdk/components/input"
 	"go.viam.com/rdk/referenceframe"
+	"go.viam.com/rdk/spatialmath"
 )
 
 var axisControls = [6]input.Control{
@@ -160,7 +161,16 @@ func (j *jog) tick() {
 	j.moveMu.Unlock()
 	if base == nil {
 		base = currentPose
+		j.loopPivot = j.pivotInEnd(j.cancelCtx)
 	}
+	endInBase, err := j.kinematic.Transform(currentInputs)
+	if err != nil {
+		j.movePending.Store(false)
+		j.logger.CWarnw(j.cancelCtx, "forward kinematics failed", "err", err)
+		return
+	}
+	baseInWorld := spatialmath.Compose(currentPose, spatialmath.PoseInverse(endInBase))
+	frames := newJogFrames(baseInWorld, j.operatorInBase, j.loopPivot)
 
 	dtSec := j.tickInterval.Seconds()
 	delta := poseDeltaStep{
@@ -175,7 +185,7 @@ func (j *jog) tick() {
 	// Scale translation and rotation independently against max_joint_vel so a
 	// wrist singularity doesn't choke translation. When scaled, reset base to
 	// currentPose so goal doesn't drift ahead in joint space.
-	scaleT, scaleR, maxJointTrans, maxJointRot := j.scaleForJointLimitSplit(currentInputs, delta, dtSec)
+	scaleT, scaleR, maxJointTrans, maxJointRot := j.scaleForJointLimitSplit(currentInputs, currentPose, baseInWorld, frames, delta, dtSec)
 	if scaleT < 1.0 || scaleR < 1.0 {
 		j.logger.CInfof(j.cancelCtx,
 			"jacobian scale_t=%.3f scale_r=%.3f joint_trans=%.3frad joint_rot=%.3frad budget=%.3frad inputs=%v",
@@ -189,12 +199,7 @@ func (j *jog) tick() {
 		base = currentPose
 	}
 
-	goal, err := applyDelta(base, delta)
-	if err != nil {
-		j.movePending.Store(false)
-		j.logger.CWarnw(j.cancelCtx, "pose composition failed", "err", err)
-		return
-	}
+	goal := applyJog(base, frames, delta)
 
 	if poseDiffExceeds(currentPose, goal, maxLagMM, maxLagDeg) {
 		goal = currentPose
@@ -298,17 +303,20 @@ func (j *jog) anyAxisAboveDeadband(vel [6]float64) bool {
 // maxJointRot). Translation and rotation are scaled independently so a
 // singularity in one axis doesn't choke the other. Both scales are 1.0 if
 // Jacobian/DLS fails.
-func (j *jog) scaleForJointLimitSplit(inputs []referenceframe.Input, d poseDeltaStep, dtSec float64) (float64, float64, float64, float64) {
+func (j *jog) scaleForJointLimitSplit(
+	inputs []referenceframe.Input,
+	end, baseInWorld spatialmath.Pose,
+	frames jogFrames,
+	d poseDeltaStep,
+	dtSec float64,
+) (float64, float64, float64, float64) {
 	J, err := jacobianAt(j.kinematic, inputs)
 	if err != nil {
 		j.logger.CWarnw(j.cancelCtx, "jacobian compute failed", "err", err)
 		return 1.0, 1.0, 0, 0
 	}
-	transTCP := []float64{d.X, d.Y, d.Z, 0, 0, 0}
-	rotTCP := []float64{
-		0, 0, 0,
-		d.RX * math.Pi / 180, d.RY * math.Pi / 180, d.RZ * math.Pi / 180,
-	}
+	transTCP := endMotionInBase(end, baseInWorld, frames, poseDeltaStep{X: d.X, Y: d.Y, Z: d.Z})
+	rotTCP := endMotionInBase(end, baseInWorld, frames, poseDeltaStep{RX: d.RX, RY: d.RY, RZ: d.RZ})
 
 	jointTrans, err := solveDLS(J, transTCP, dlsLambda)
 	if err != nil {
@@ -323,6 +331,17 @@ func (j *jog) scaleForJointLimitSplit(inputs []referenceframe.Input, d poseDelta
 	return jointVelScale(jointTrans, j.maxJointVelRads, dtSec),
 		jointVelScale(jointRot, j.maxJointVelRads, dtSec),
 		maxAbs(jointTrans), maxAbs(jointRot)
+}
+
+// endMotionInBase returns the motion of the arm's end for one step, in the
+// arm's base frame, as the Jacobian's rows order it: the translation in mm and
+// the rotation vector in radians.
+func endMotionInBase(end, baseInWorld spatialmath.Pose, frames jogFrames, d poseDeltaStep) []float64 {
+	goal := applyJog(end, frames, d)
+	worldToBase := spatialmath.PoseInverse(baseInWorld).Orientation().RotationMatrix()
+	trans := worldToBase.Mul(goal.Point().Sub(end.Point()))
+	rot := worldToBase.Mul(rotationVector(end.Orientation(), goal.Orientation()))
+	return []float64{trans.X, trans.Y, trans.Z, rot.X, rot.Y, rot.Z}
 }
 
 func maxAbs(xs []float64) float64 {

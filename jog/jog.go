@@ -59,6 +59,10 @@ type Config struct {
 	GripperName   string `json:"gripper,omitempty"`
 	GripperButton string `json:"gripper_button,omitempty"`
 
+	// OperatorPosition is where the operator stands: "behind" the arm, looking
+	// the way it faces, or in "front" of it, facing it.
+	OperatorPosition string `json:"operator_position,omitempty"`
+
 	Deadband              *float64 `json:"deadband,omitempty"`
 	TranslationMMPerSec   *float64 `json:"translation_mm_per_sec,omitempty"`
 	RotationDegPerSec     *float64 `json:"rotation_deg_per_sec,omitempty"`
@@ -99,6 +103,9 @@ func (c *Config) Validate(path string) ([]string, []string, error) {
 		if value != nil && *value <= 0 {
 			return nil, nil, resource.NewConfigValidationError(path, fmt.Errorf("%s must be positive", name))
 		}
+	}
+	if _, err := parseOperatorPosition(c.OperatorPosition); err != nil {
+		return nil, nil, resource.NewConfigValidationError(path, err)
 	}
 	if c.InputTimeoutMs != nil && *c.InputTimeoutMs < 0 {
 		return nil, nil, resource.NewConfigValidationError(path, errors.New("input_timeout_ms must not be negative"))
@@ -146,8 +153,19 @@ type jog struct {
 
 	// Optional gripper + the button Control that toggles it.
 	gripper       gripper.Gripper
+	gripperName   string
 	gripperButton input.Control
 	gripperOpen   atomic.Bool
+
+	// The jog pivots at the gripper's frame, which it reads from pivotFS, or
+	// at the arm's end when no gripper is configured.
+	operatorPosition operatorPosition
+	operatorInBase   spatialmath.Orientation
+	pivotFS          framesystem.Service
+	pivotWarned      atomic.Bool
+	// loopPivot is the pivot of the teleop pipeline's jog, read when a jog
+	// starts. Only tick uses it.
+	loopPivot spatialmath.Pose
 
 	deadband        float64
 	transPerSec     float64
@@ -266,6 +284,18 @@ func newJog(
 	startAllowanceMs := firstNonNil(cfg.StreamedStartAllowanceMs, defaultStreamedStartAllowanceMs)
 	streamed := firstNonNil(cfg.Streamed, false)
 
+	position, err := parseOperatorPosition(cfg.OperatorPosition)
+	if err != nil {
+		return nil, err
+	}
+	var pivotFS framesystem.Service
+	if gripperRes != nil {
+		pivotFS, err = framesystem.FromDependencies(deps)
+		if err != nil {
+			return nil, fmt.Errorf("frame system not available for the gripper's frame: %w", err)
+		}
+	}
+
 	var frameSystem framesystem.Service
 	if streamed && firstNonNil(cfg.StreamedCollisionCheck, true) {
 		frameSystem, err = framesystem.FromDependencies(deps)
@@ -278,27 +308,32 @@ func newJog(
 
 	cancelCtx, cancelFunc := context.WithCancel(context.Background())
 	j := &jog{
-		Named:           conf.ResourceName().AsNamed(),
-		logger:          logger,
-		arm:             armRes,
-		armName:         cfg.ArmName,
-		motionSvc:       motionSvc,
-		kinematic:       kinematic,
-		gripper:         gripperRes,
-		gripperButton:   input.Control(gripperButton),
-		deadband:        firstNonNil(cfg.Deadband, defaultDeadband),
-		transPerSec:     firstNonNil(cfg.TranslationMMPerSec, defaultTranslationMMPerSec),
-		rotPerSec:       firstNonNil(cfg.RotationDegPerSec, defaultRotationDegPerSec),
-		tickInterval:    tickInterval(firstNonNil(cfg.TickHz, defaultTickHz)),
-		maxJointVelRads: utils.DegToRad(firstNonNil(cfg.MaxJointVelDegsPerSec, defaultMaxJointVelDegsPerSec)),
-		streamed:        streamed,
-		frameSystem:     frameSystem,
-		inputTimeout:    time.Duration(inputTimeoutMs * float64(time.Millisecond)),
-		epoch:           time.Now(),
-		needNeutral:     streamed,
-		neutralAfter:    time.Now().Add(streamNeutralSettle),
-		startAllowance:  time.Duration(startAllowanceMs * float64(time.Millisecond)),
-		allowEmptyWorld: firstNonNil(cfg.StreamedAllowEmptyWorld, false),
+		Named:       conf.ResourceName().AsNamed(),
+		logger:      logger,
+		arm:         armRes,
+		armName:     cfg.ArmName,
+		motionSvc:   motionSvc,
+		kinematic:   kinematic,
+		gripper:     gripperRes,
+		gripperName: cfg.GripperName,
+		pivotFS:     pivotFS,
+
+		operatorPosition: position,
+		operatorInBase:   position.inBase(),
+		gripperButton:    input.Control(gripperButton),
+		deadband:         firstNonNil(cfg.Deadband, defaultDeadband),
+		transPerSec:      firstNonNil(cfg.TranslationMMPerSec, defaultTranslationMMPerSec),
+		rotPerSec:        firstNonNil(cfg.RotationDegPerSec, defaultRotationDegPerSec),
+		tickInterval:     tickInterval(firstNonNil(cfg.TickHz, defaultTickHz)),
+		maxJointVelRads:  utils.DegToRad(firstNonNil(cfg.MaxJointVelDegsPerSec, defaultMaxJointVelDegsPerSec)),
+		streamed:         streamed,
+		frameSystem:      frameSystem,
+		inputTimeout:     time.Duration(inputTimeoutMs * float64(time.Millisecond)),
+		epoch:            time.Now(),
+		needNeutral:      streamed,
+		neutralAfter:     time.Now().Add(streamNeutralSettle),
+		startAllowance:   time.Duration(startAllowanceMs * float64(time.Millisecond)),
+		allowEmptyWorld:  firstNonNil(cfg.StreamedAllowEmptyWorld, false),
 
 		collisionMarginMM: firstNonNil(cfg.StreamedCollisionMarginMM, defaultStreamedCollisionMarginMM),
 		streamVelMaxRads:  utils.DegToRad(streamVelMaxDegs),
@@ -335,6 +370,7 @@ func newJog(
 		"translation_mm_per_sec", j.transPerSec,
 		"rotation_deg_per_sec", j.rotPerSec,
 		"streamed", j.streamed,
+		"operator_position", j.operatorPosition,
 		"engaged", j.engaged.Load(),
 	)
 	return j, nil
@@ -359,6 +395,24 @@ func (j *jog) armPoseInWorld(ctx context.Context) (spatialmath.Pose, error) {
 		return nil, err
 	}
 	return pif.Pose(), nil
+}
+
+// pivotInEnd returns the pose of the gripper's frame in the frame of the
+// arm's end, or nil, which pivots at the arm's end, when no gripper is
+// configured or the gripper's frame cannot be read.
+func (j *jog) pivotInEnd(ctx context.Context) spatialmath.Pose {
+	if j.pivotFS == nil {
+		return nil
+	}
+	pif, err := j.pivotFS.GetPose(ctx, j.gripperName, j.armName, nil, nil)
+	if err != nil {
+		if !j.pivotWarned.Swap(true) {
+			j.logger.CWarnw(ctx, "cannot read the gripper's frame; rotations pivot at the arm's end", "err", err)
+		}
+		return nil
+	}
+	j.pivotWarned.Store(false)
+	return pif.Pose()
 }
 
 func (j *jog) openPipeline(ctx context.Context) error {

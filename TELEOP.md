@@ -46,7 +46,8 @@ of blowing up.
 | `arm` *(required)*        | —          | Arm resource name.                                                       |
 | `input_controller` *(req)*| —          | Input controller resource name.                                          |
 | `motion`                  | `"motion"` | Name of the motion service.                                              |
-| `gripper`                 | —          | Optional gripper resource name. Toggled by `gripper_button`.             |
+| `gripper`                 | —          | Optional gripper resource name. Toggled by `gripper_button`. Rotations pivot at its frame. See [Frames](#frames). |
+| `operator_position`       | `"behind"` | Where the operator stands: `"behind"` the arm or in `"front"` of it. Sets the directions of the cap's pushes and tilts. See [Frames](#frames). |
 | `gripper_button`          | `"ButtonMenu"` | Button Control that toggles the gripper on `ButtonPress`.            |
 | `deadband`                | `0.05`     | Minimum axis magnitude to register.                                      |
 | `translation_mm_per_sec`  | `150`      | TCP speed at full stick, in mm/s. Direct cap.                            |
@@ -64,6 +65,36 @@ of blowing up.
 | `streamed_collision_margin_mm` | `10`  | Streamed mode only. The closest that the collision check lets two geometries come, in mm. |
 | `streamed_allow_empty_world` | `false` | Streamed mode only. Let a move start when the frame system has no geometry beside the arm's. The collision check then checks only the arm against itself. |
 | `input_timeout_ms`        | `300`      | Streamed mode only. The service treats the input as released when no axis event has arrived for this long, in ms. `0` turns the timeout off. See [When the arm stops](#when-the-arm-stops). |
+
+## Frames
+
+The arm faces its base frame's +x. The operator stands either behind the arm,
+looking the way it faces, or in front of it, facing it across its work area,
+and `operator_position` says which. Forward on the cap is away from the
+operator, and right is the operator's right:
+
+| `operator_position` | cap forward | cap right | cap up |
+|---------------------|-------------|-----------|--------|
+| `"behind"`          | base +x     | base −y   | base +z |
+| `"front"`           | base −x     | base +y   | base +z |
+
+Pushing the cap moves the tool along these directions. Tilting the cap turns
+the tool the way the cap turns, about the same horizontal directions: a
+forward tilt swings the top of the tool forward, and a right tilt swings it to
+the right. Twisting the cap turns the tool about its own axis, the way the cap
+turns: a clockwise twist, seen from above, turns a tool that points down
+clockwise. In streamed mode, tilts and a twist together turn the tool no faster
+than `rotation_deg_per_sec`.
+
+Every rotation pivots at the gripper's frame when `gripper` is set, so the
+point that the gripper's frame marks, such as the tips of the jaws, stays where
+it is and the arm's end swings around it. The service reads the gripper's
+frame from the frame system when each jog starts. With no `gripper`, or when
+the gripper has no frame, rotations pivot at the arm's end, and the service
+logs a warning for a gripper whose frame it cannot read.
+
+The directions are in the arm's base frame, which is the world frame when the
+arm's frame in the machine's config has no rotation.
 
 ## DoCommand
 
