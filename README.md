@@ -66,6 +66,14 @@ In streamed mode the service checks each step for collisions against the
 machine's frame system, treats an axis that sends no event for 300 ms as
 released, and starts only on the `start` command unless `auto_start` is set.
 
+The arm faces its base frame's +x. `operator_position` says where the operator
+stands: `"behind"` the arm, the default, where cap forward is base +x and cap
+right is base −y, or in `"front"` of it, facing it, where cap forward is
+base −x and cap right is base +y. The cap's tilts turn the tool about the same
+horizontal directions, and the twist turns it about its own axis. With a
+`gripper` set, every rotation pivots at the gripper's frame, so the point that
+the frame marks, such as the jaws' tips, stays put.
+
 See [TELEOP.md](TELEOP.md) for config, tuning, streamed mode, and a speed-knob
 table (careful alignment vs. general vs. rapid repositioning).
 

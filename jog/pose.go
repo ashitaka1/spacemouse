@@ -1,89 +1,103 @@
 package jog
 
 import (
+	"fmt"
 	"math"
 
+	"github.com/golang/geo/r3"
 	"go.viam.com/rdk/spatialmath"
-	"gonum.org/v1/gonum/num/quat"
 )
 
+// poseDeltaStep is one step of the commanded motion: a translation in mm along
+// the operator frame's right, forward and up axes, and rotations in degrees as
+// the input controller reports them. RX is a tilt of the cap toward forward, RY
+// a tilt toward the right, and RZ a clockwise twist seen from above.
 type poseDeltaStep struct {
 	X, Y, Z    float64
 	RX, RY, RZ float64
 }
 
-// Fixed RX→RY→RZ composition order keeps results deterministic across ticks.
-func applyDelta(current spatialmath.Pose, d poseDeltaStep) (spatialmath.Pose, error) {
-	pt := current.Point()
-	pt.X += d.X
-	pt.Y += d.Y
-	pt.Z += d.Z
+// operatorPosition is where the operator stands, relative to the arm, which
+// faces its base frame's +x.
+type operatorPosition string
 
-	pose := spatialmath.NewPose(pt, current.Orientation())
-	for _, step := range [...]struct {
-		axis string
-		deg  float64
-	}{
-		{"rx", d.RX}, {"ry", d.RY}, {"rz", d.RZ},
-	} {
-		if step.deg == 0 {
-			continue
-		}
-		var err error
-		pose, err = rotatePose(pose, step.axis, step.deg)
-		if err != nil {
-			return nil, err
-		}
+const (
+	// The operator stands behind the arm and looks the way it faces: forward
+	// is the base's +x and right is its -y.
+	operatorBehind operatorPosition = "behind"
+	// The operator faces the arm across its work area: forward is the base's
+	// -x and right is its +y.
+	operatorFront operatorPosition = "front"
+
+	defaultOperatorPosition = operatorBehind
+)
+
+func parseOperatorPosition(s string) (operatorPosition, error) {
+	switch p := operatorPosition(s); p {
+	case "":
+		return defaultOperatorPosition, nil
+	case operatorBehind, operatorFront:
+		return p, nil
+	default:
+		return "", fmt.Errorf("operator_position must be %q or %q, not %q", operatorBehind, operatorFront, s)
 	}
-	return pose, nil
 }
 
-// Duplicated in viam:beanjamin:dial-control-motion — candidate for rdk/spatialmath upstream.
-func rotatePose(pose spatialmath.Pose, axis string, deg float64) (spatialmath.Pose, error) {
-	theta := deg * math.Pi / 180.0
-	half := theta / 2.0
-	cosHalf, sinHalf := math.Cos(half), math.Sin(half)
-
-	var rotQ quat.Number
-	switch axis {
-	case "rx":
-		rotQ = quat.Number{Real: cosHalf, Imag: sinHalf}
-	case "ry":
-		rotQ = quat.Number{Real: cosHalf, Jmag: sinHalf}
-	case "rz":
-		rotQ = quat.Number{Real: cosHalf, Kmag: sinHalf}
-	default:
-		return nil, errUnknownAxis(axis)
+// inBase returns the orientation of the operator frame in the arm's base
+// frame. The operator frame's x is the operator's right, y is forward, and z
+// is the base's z.
+func (p operatorPosition) inBase() spatialmath.Orientation {
+	yaw := -math.Pi / 2
+	if p == operatorFront {
+		yaw = math.Pi / 2
 	}
+	return &spatialmath.R4AA{Theta: yaw, RZ: 1}
+}
 
-	currentQ := pose.Orientation().Quaternion()
-	newQ := quat.Mul(quat.Number{
-		Real: currentQ.Real,
-		Imag: currentQ.Imag,
-		Jmag: currentQ.Jmag,
-		Kmag: currentQ.Kmag,
-	}, rotQ)
+// jogFrames are the frames that a step of the commanded motion refers to.
+type jogFrames struct {
+	// The orientation of the operator frame in the world frame.
+	operator spatialmath.Orientation
+	// The pose of the pivot in the frame of the arm's end: the gripper's
+	// frame, or the zero pose, which pivots at the arm's end.
+	pivotInEnd spatialmath.Pose
+}
 
-	if mag := quat.Abs(newQ); mag > 1e-10 {
-		newQ = quat.Scale(1.0/mag, newQ)
+func newJogFrames(baseInWorld spatialmath.Pose, operatorInBase spatialmath.Orientation, pivotInEnd spatialmath.Pose) jogFrames {
+	if pivotInEnd == nil {
+		pivotInEnd = spatialmath.NewZeroPose()
 	}
+	operator := spatialmath.Compose(
+		spatialmath.NewPoseFromOrientation(baseInWorld.Orientation()),
+		spatialmath.NewPoseFromOrientation(operatorInBase),
+	).Orientation()
+	return jogFrames{operator: operator, pivotInEnd: pivotInEnd}
+}
 
-	w := math.Min(1.0, math.Max(-1.0, newQ.Real))
-	theta2 := 2.0 * math.Acos(w)
-	sinT := math.Sin(theta2 / 2.0)
+// applyJog returns the pose of the arm's end, in the world frame, after one
+// step of the commanded motion from end. The pivot translates along the
+// operator frame's axes and turns by jogRotation, and the arm's end moves
+// around it.
+func applyJog(end spatialmath.Pose, f jogFrames, d poseDeltaStep) spatialmath.Pose {
+	pivot := spatialmath.Compose(end, f.pivotInEnd)
+	turn := spatialmath.NewPoseFromOrientation(spatialmath.R3ToR4(jogRotation(end, f, d)))
+	orientation := spatialmath.Compose(turn, spatialmath.NewPoseFromOrientation(pivot.Orientation())).Orientation()
+	shift := f.operator.RotationMatrix().Mul(r3.Vector{X: d.X, Y: d.Y, Z: d.Z})
+	moved := spatialmath.NewPose(pivot.Point().Add(shift), orientation)
+	return spatialmath.Compose(moved, spatialmath.PoseInverse(f.pivotInEnd))
+}
 
-	var ori spatialmath.Orientation
-	if sinT < 1e-10 {
-		ori = &spatialmath.R4AA{Theta: 0, RX: 1}
-	} else {
-		ori = &spatialmath.R4AA{
-			Theta: theta2,
-			RX:    newQ.Imag / sinT,
-			RY:    newQ.Jmag / sinT,
-			RZ:    newQ.Kmag / sinT,
-		}
-	}
-	return spatialmath.NewPose(pose.Point(), ori), nil
+// jogRotation returns the rotation of one step as a rotation vector in the
+// world frame, in radians. The cap's tilts turn the tool about the operator
+// frame's horizontal axes, the way the cap turns, and the cap's twist turns
+// the tool about its own z axis.
+func jogRotation(end spatialmath.Pose, f jogFrames, d poseDeltaStep) r3.Vector {
+	// The input controller reports a forward tilt as positive RX, which is a
+	// rotation about the operator's left, -x, and a right tilt as positive RY,
+	// a rotation about forward, +y.
+	tilt := f.operator.RotationMatrix().Mul(r3.Vector{X: -d.RX, Y: d.RY})
+	toolZ := spatialmath.Compose(end, f.pivotInEnd).Orientation().RotationMatrix().Mul(r3.Vector{Z: 1})
+	return tilt.Add(toolZ.Mul(d.RZ)).Mul(math.Pi / 180)
 }
 
 func poseDiffExceeds(a, b spatialmath.Pose, posMM, rotDeg float64) bool {
@@ -93,7 +107,3 @@ func poseDiffExceeds(a, b spatialmath.Pose, posMM, rotDeg float64) bool {
 	angleDeg := math.Abs(spatialmath.OrientationBetween(a.Orientation(), b.Orientation()).AxisAngles().Theta) * 180 / math.Pi
 	return angleDeg > rotDeg
 }
-
-type errUnknownAxis string
-
-func (e errUnknownAxis) Error() string { return "unknown rotation axis " + string(e) }

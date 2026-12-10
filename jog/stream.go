@@ -80,6 +80,7 @@ type streamPlanner struct {
 	model       referenceframe.Model
 	baseInWorld spatialmath.Pose
 	worldInBase spatialmath.Pose
+	frames      jogFrames
 	follower    *jointFollower
 
 	transPerSec float64
@@ -98,6 +99,8 @@ func newStreamPlanner(
 	model referenceframe.Model,
 	seed []referenceframe.Input,
 	endInWorld spatialmath.Pose,
+	operatorInBase spatialmath.Orientation,
+	pivotInEnd spatialmath.Pose,
 	velMax, accMax, transPerSec, rotPerSec float64,
 ) (*streamPlanner, error) {
 	endInBase, err := model.Transform(seed)
@@ -114,6 +117,7 @@ func newStreamPlanner(
 		model:       model,
 		baseInWorld: baseInWorld,
 		worldInBase: spatialmath.PoseInverse(baseInWorld),
+		frames:      newJogFrames(baseInWorld, operatorInBase, pivotInEnd),
 		follower:    newJointFollower(seed, lower, upper, velMax, accMax),
 		transPerSec: transPerSec,
 		rotPerSec:   rotPerSec,
@@ -193,10 +197,14 @@ func (p *streamPlanner) jointVelocities(vel [6]float64) ([]float64, error) {
 	if err != nil {
 		return nil, fmt.Errorf("forward kinematics at the commanded position: %w", err)
 	}
-	goal, err := applyDelta(spatialmath.Compose(p.baseInWorld, endInBase), p.deltaFor(vel))
-	if err != nil {
-		return nil, err
+	end := spatialmath.Compose(p.baseInWorld, endInBase)
+	d := p.deltaFor(vel)
+	// The tilts and the twist turn about axes that are not orthogonal unless
+	// the tool points straight down, so their sum is capped here.
+	if turned, most := utils.RadToDeg(jogRotation(end, p.frames, d).Norm()), p.rotPerSec*streamStep.Seconds(); turned > most {
+		d.RX, d.RY, d.RZ = d.RX*most/turned, d.RY*most/turned, d.RZ*most/turned
 	}
+	goal := applyJog(end, p.frames, d)
 	target, err := solveNear(p.model, p.follower.pos, spatialmath.Compose(p.worldInBase, goal))
 	if err != nil {
 		return nil, err
@@ -344,7 +352,7 @@ func (j *jog) newSessionPlanner(ctx context.Context) (*streamPlanner, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read current pose: %w", err)
 	}
-	p, err := newStreamPlanner(j.kinematic, seed, endInWorld,
+	p, err := newStreamPlanner(j.kinematic, seed, endInWorld, j.operatorInBase, j.pivotInEnd(cmdCtx),
 		j.streamVelMaxRads, j.streamAccMaxRads, j.transPerSec, j.rotPerSec)
 	if err != nil {
 		return nil, err
