@@ -160,17 +160,17 @@ func (j *jog) tick() {
 	base := j.virtualGoal
 	j.moveMu.Unlock()
 	if base == nil {
+		endInBase, err := j.kinematic.Transform(currentInputs)
+		if err != nil {
+			j.movePending.Store(false)
+			j.logger.CWarnw(j.cancelCtx, "forward kinematics failed", "err", err)
+			return
+		}
 		base = currentPose
-		j.loopPivot = j.pivotInEnd(j.cancelCtx)
+		j.loopBaseInWorld = spatialmath.Compose(currentPose, spatialmath.PoseInverse(endInBase))
+		j.loopFrames = newJogFrames(j.loopBaseInWorld, j.operatorInBase, j.pivotInEnd(j.cancelCtx))
 	}
-	endInBase, err := j.kinematic.Transform(currentInputs)
-	if err != nil {
-		j.movePending.Store(false)
-		j.logger.CWarnw(j.cancelCtx, "forward kinematics failed", "err", err)
-		return
-	}
-	baseInWorld := spatialmath.Compose(currentPose, spatialmath.PoseInverse(endInBase))
-	frames := newJogFrames(baseInWorld, j.operatorInBase, j.loopPivot)
+	baseInWorld, frames := j.loopBaseInWorld, j.loopFrames
 
 	dtSec := j.tickInterval.Seconds()
 	delta := poseDeltaStep{

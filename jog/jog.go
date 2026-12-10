@@ -163,9 +163,10 @@ type jog struct {
 	operatorInBase   spatialmath.Orientation
 	pivotFS          framesystem.Service
 	pivotWarned      atomic.Bool
-	// loopPivot is the pivot of the teleop pipeline's jog, read when a jog
-	// starts. Only tick uses it.
-	loopPivot spatialmath.Pose
+	// The arm's base in the world and the frames of the teleop pipeline's
+	// jog, read when a jog starts. Only tick uses them.
+	loopBaseInWorld spatialmath.Pose
+	loopFrames      jogFrames
 
 	deadband        float64
 	transPerSec     float64
