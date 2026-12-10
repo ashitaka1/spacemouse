@@ -3,7 +3,7 @@
   "module_id": "viamdemo:spacemouse",
   "visibility": "private",
   "url": "https://github.com/ashitaka1/spacemouse",
-  "description": "3Dconnexion SpaceMouse support with streamed jog, from the ashitaka1/spacemouse fork's streamed-jog branch, for the industrial automation demo.",
+  "description": "3Dconnexion SpaceMouse support with streamed jog, from the ashitaka1/spacemouse fork's streamed-jog-hardening branch, for the industrial automation demo.",
   "models": [
     {
       "api": "rdk:component:input_controller",
