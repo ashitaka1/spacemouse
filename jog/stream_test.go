@@ -66,8 +66,8 @@ func fk(t *testing.T, m referenceframe.Model, q []referenceframe.Input) spatialm
 func TestSolveNear_FindsNearbyGoal(t *testing.T) {
 	m := sixJointModel(t)
 	start := fk(t, m, sixJointHome)
-	goal, err := applyDelta(start, poseDeltaStep{X: 2, Y: -1.5, Z: 1, RX: 0.3, RZ: -0.2})
-	test.That(t, err, test.ShouldBeNil)
+	goal := applyJog(start, newJogFrames(spatialmath.NewZeroPose(), baseAlignedOperator, nil),
+		poseDeltaStep{X: 2, Y: -1.5, Z: 1, RX: 0.3, RZ: -0.2})
 
 	q, err := solveNear(m, sixJointHome, goal)
 	test.That(t, err, test.ShouldBeNil)
@@ -81,9 +81,8 @@ func TestSolveNear_FindsNearbyGoal(t *testing.T) {
 
 func TestSolveNear_RejectsGoalThatJumpsJoints(t *testing.T) {
 	m := sixJointModel(t)
-	goal, err := applyDelta(fk(t, m, sixJointHome), poseDeltaStep{X: 150})
-	test.That(t, err, test.ShouldBeNil)
-	_, err = solveNear(m, sixJointHome, goal)
+	goal := applyJog(fk(t, m, sixJointHome), newJogFrames(spatialmath.NewZeroPose(), baseAlignedOperator, nil), poseDeltaStep{X: 150})
+	_, err := solveNear(m, sixJointHome, goal)
 	test.That(t, err, test.ShouldNotBeNil)
 }
 
@@ -102,6 +101,11 @@ func TestSolveNear_RejectsGoalPastJointLimit(t *testing.T) {
 	test.That(t, err, test.ShouldBeNil)
 }
 
+// baseAlignedOperator is an operator frame aligned with the arm's base frame,
+// so that the tests of the streamed path can command motion along the base's
+// axes.
+var baseAlignedOperator = spatialmath.NewZeroOrientation()
+
 const (
 	testTransPerSec = 60.0
 	testRotPerSec   = 15.0
@@ -110,7 +114,7 @@ const (
 func testPlanner(t *testing.T, m referenceframe.Model, baseInWorld spatialmath.Pose, transPerSec float64) *streamPlanner {
 	t.Helper()
 	endInWorld := spatialmath.Compose(baseInWorld, fk(t, m, sixJointHome))
-	p, err := newStreamPlanner(m, sixJointHome, endInWorld, testVelMax, testAccMax, transPerSec, testRotPerSec)
+	p, err := newStreamPlanner(m, sixJointHome, endInWorld, baseAlignedOperator, nil, testVelMax, testAccMax, transPerSec, testRotPerSec)
 	test.That(t, err, test.ShouldBeNil)
 	return p
 }
@@ -281,16 +285,15 @@ func TestPlanner_SlowsAlongTheLineWhenAJointCapBinds(t *testing.T) {
 	test.That(t, math.Hypot(moved.X, moved.Z), test.ShouldBeLessThan, 3.0)
 }
 
-func TestPlanner_JogsAlongWorldAxesWhenTheBaseIsRotated(t *testing.T) {
+func TestPlanner_JogsAlongTheBaseAxesWhenTheBaseIsRotated(t *testing.T) {
 	m := sixJointModel(t)
 	baseInWorld := spatialmath.NewPose(r3.Vector{X: 500, Y: -200}, &spatialmath.R4AA{Theta: math.Pi / 2, RZ: 1})
 	p := testPlanner(t, m, baseInWorld, testTransPerSec)
 	points := jogFor(p, [6]float64{1}, 100)
 
 	moved := fk(t, m, points[len(points)-1].Positions).Point().Sub(fk(t, m, sixJointHome).Point())
-	// World +X is the base's -Y when the base is turned a quarter turn about Z.
-	test.That(t, moved.Y, test.ShouldBeLessThan, -40)
-	test.That(t, math.Hypot(moved.X, moved.Z), test.ShouldBeLessThan, 0.25)
+	test.That(t, moved.X, test.ShouldBeGreaterThan, 40)
+	test.That(t, math.Hypot(moved.Y, moved.Z), test.ShouldBeLessThan, 0.25)
 }
 
 func TestPlanner_BrakesToRestWhenTheMotionHasNoSolution(t *testing.T) {
@@ -644,6 +647,7 @@ func streamedJog(t *testing.T, mutate func(*Config)) (*jog, *streamArm, *fakeInp
 	res, err := newJog(context.Background(), deps, conf, logging.NewTestLogger(t))
 	test.That(t, err, test.ShouldBeNil)
 	j := res.(*jog)
+	j.operatorInBase = baseAlignedOperator
 	t.Cleanup(func() { test.That(t, j.Close(context.Background()), test.ShouldBeNil) })
 	// The input is neutral, and this tick sees it so.
 	j.moveMu.Lock()
@@ -1589,7 +1593,7 @@ func TestPlanner_UR5eStaysInsideTheJointLimitsUnderRandomDeflection(t *testing.T
 		deg(0, -90, 175, -90, -90, 0),
 	} {
 		for trial := 0; trial < 20; trial++ {
-			p, err := newStreamPlanner(m, start, fk(t, m, start), velMax, accMax, 150, 30)
+			p, err := newStreamPlanner(m, start, fk(t, m, start), baseAlignedOperator, nil, velMax, accMax, 150, 30)
 			test.That(t, err, test.ShouldBeNil)
 			points := []arm.TrajectoryPoint{p.point()}
 			var vel [6]float64
@@ -1621,7 +1625,7 @@ func TestPlanner_UR5eJogsFromTheWristSingularityWithinTheCaps(t *testing.T) {
 	start := deg(10, -80, 100, -110, 0, 20)
 	rng := rand.New(rand.NewSource(3))
 	for trial := 0; trial < 20; trial++ {
-		p, err := newStreamPlanner(m, start, fk(t, m, start), velMax, accMax, 100, 20)
+		p, err := newStreamPlanner(m, start, fk(t, m, start), baseAlignedOperator, nil, velMax, accMax, 100, 20)
 		test.That(t, err, test.ShouldBeNil)
 		d := r3.Vector{X: rng.NormFloat64(), Y: rng.NormFloat64(), Z: rng.NormFloat64()}.Normalize()
 		points := append([]arm.TrajectoryPoint{p.point()}, jogFor(p, [6]float64{d.X, d.Y, d.Z}, 200)...)
@@ -1884,4 +1888,25 @@ func TestArmProgress_AnArmThatDoesNotStartLagsOnceTheAllowanceHasPassed(t *testi
 	p.add(rampPoints(0, 200))
 	p.observe(jointSample{at: zero.Add(800 * time.Millisecond), joints: []referenceframe.Input{0, -1}})
 	test.That(t, p.lag(), test.ShouldEqual, 300*time.Millisecond)
+}
+
+func TestPlanner_TiltKeepsTheGrippersTipInPlace(t *testing.T) {
+	m := sixJointModel(t)
+	tip := spatialmath.NewPoseFromPoint(r3.Vector{Z: 248})
+	for _, rot := range [][6]float64{{0, 0, 0, 1}, {0, 0, 0, 0, 1}, {0, 0, 0, 0, 0, 1}} {
+		p, err := newStreamPlanner(m, sixJointHome, fk(t, m, sixJointHome), operatorFront.inBase(), tip,
+			testVelMax, testAccMax, testTransPerSec, testRotPerSec)
+		test.That(t, err, test.ShouldBeNil)
+		start := spatialmath.Compose(fk(t, m, sixJointHome), tip)
+		points := append([]arm.TrajectoryPoint{p.point()}, jogFor(p, rot, 150)...)
+		points = append(points, brakeToRest(t, p)...)
+		assertTrajectory(t, points, testVelMax, testAccMax)
+		for k, pt := range points {
+			if moved := spatialmath.Compose(fk(t, m, pt.Positions), tip).Point().Sub(start.Point()).Norm(); moved > 0.5 {
+				t.Fatalf("rotation %v point %d: the tip moved %.2f mm", rot, k, moved)
+			}
+		}
+		end := spatialmath.Compose(fk(t, m, points[len(points)-1].Positions), tip)
+		test.That(t, rotationVector(start.Orientation(), end.Orientation()).Norm()*180/math.Pi, test.ShouldBeGreaterThan, 15)
+	}
 }

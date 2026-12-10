@@ -57,7 +57,7 @@ func wallAhead(t *testing.T, m referenceframe.Model, joints []referenceframe.Inp
 
 func ur5ePlanner(t *testing.T, m referenceframe.Model, joints []referenceframe.Input, transPerSec float64) *streamPlanner {
 	t.Helper()
-	p, err := newStreamPlanner(m, joints, fk(t, m, joints), testVelMax, testAccMax, transPerSec, testRotPerSec)
+	p, err := newStreamPlanner(m, joints, fk(t, m, joints), baseAlignedOperator, nil, testVelMax, testAccMax, transPerSec, testRotPerSec)
 	test.That(t, err, test.ShouldBeNil)
 	return p
 }

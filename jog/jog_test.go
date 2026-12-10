@@ -28,13 +28,14 @@ func fiftyHz(t *testing.T, deadband float64) *jog {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	return &jog{
-		logger:       logging.NewTestLogger(t),
-		deadband:     deadband,
-		transPerSec:  100.0,
-		rotPerSec:    45.0,
-		tickInterval: 20 * time.Millisecond,
-		cancelCtx:    ctx,
-		cancelFunc:   cancel,
+		logger:         logging.NewTestLogger(t),
+		deadband:       deadband,
+		transPerSec:    100.0,
+		rotPerSec:      45.0,
+		tickInterval:   20 * time.Millisecond,
+		operatorInBase: baseAlignedOperator,
+		cancelCtx:      ctx,
+		cancelFunc:     cancel,
 	}
 }
 
@@ -44,36 +45,6 @@ func TestAnyAboveDeadband(t *testing.T) {
 	test.That(t, j.anyAxisAboveDeadband([6]float64{0.05, 0.05, 0.05, 0.05, 0.05, 0.05}), test.ShouldBeFalse)
 	test.That(t, j.anyAxisAboveDeadband([6]float64{0, 0, 0, 0, 0, 0.2}), test.ShouldBeTrue)
 	test.That(t, j.anyAxisAboveDeadband([6]float64{-0.2, 0, 0, 0, 0, 0}), test.ShouldBeTrue)
-}
-
-func TestApplyDelta_TranslationOnly(t *testing.T) {
-	start := spatialmath.NewPose(
-		r3.Vector{X: 100, Y: 200, Z: 300},
-		&spatialmath.R4AA{Theta: 0, RX: 1},
-	)
-	out, err := applyDelta(start, poseDeltaStep{X: 5, Y: -3, Z: 2})
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, out.Point().X, test.ShouldAlmostEqual, 105.0)
-	test.That(t, out.Point().Y, test.ShouldAlmostEqual, 197.0)
-	test.That(t, out.Point().Z, test.ShouldAlmostEqual, 302.0)
-	// orientation unchanged
-	oriBefore := start.Orientation().AxisAngles()
-	oriAfter := out.Orientation().AxisAngles()
-	test.That(t, oriAfter.Theta, test.ShouldAlmostEqual, oriBefore.Theta)
-}
-
-func TestApplyDelta_RotationChangesOrientation(t *testing.T) {
-	start := spatialmath.NewPose(
-		r3.Vector{X: 100, Y: 200, Z: 300},
-		&spatialmath.R4AA{Theta: 0, RX: 1},
-	)
-	out, err := applyDelta(start, poseDeltaStep{RZ: 10})
-	test.That(t, err, test.ShouldBeNil)
-	// position unchanged
-	test.That(t, out.Point().X, test.ShouldAlmostEqual, 100.0)
-	// orientation theta should now be ~10 degrees in radians
-	ori := out.Orientation().AxisAngles()
-	test.That(t, ori.Theta, test.ShouldAlmostEqual, 10.0*3.141592653589793/180.0, 1e-9)
 }
 
 func TestTick_BelowDeadbandSkipsArmCalls(t *testing.T) {
@@ -650,3 +621,26 @@ func (f *fakeInput) fire(control input.Control, event input.EventType, value flo
 
 // pin unused imports so the file compiles cleanly without "declared but not used" noise.
 var _ = input.AbsoluteX
+
+func TestPivotInEnd_IsTheGrippersFrameInTheArmsEndFrame(t *testing.T) {
+	j := fiftyHz(t, 0.1)
+	j.armName, j.gripperName = "arm", "gripper"
+	fsSvc := inject.NewFrameSystemService("$framesystem")
+	var asked [2]string
+	fsSvc.GetPoseFunc = func(_ context.Context, component, destination string, _ []*referenceframe.LinkInFrame, _ map[string]interface{}) (*referenceframe.PoseInFrame, error) {
+		asked = [2]string{component, destination}
+		return referenceframe.NewPoseInFrame(destination, spatialmath.NewPoseFromPoint(r3.Vector{Z: 248})), nil
+	}
+	j.pivotFS = fsSvc
+	pivot := j.pivotInEnd(context.Background())
+	test.That(t, asked, test.ShouldEqual, [2]string{"gripper", "arm"})
+	test.That(t, pivot.Point().Z, test.ShouldEqual, 248.0)
+
+	fsSvc.GetPoseFunc = func(context.Context, string, string, []*referenceframe.LinkInFrame, map[string]interface{}) (*referenceframe.PoseInFrame, error) {
+		return nil, errors.New("no frame")
+	}
+	test.That(t, j.pivotInEnd(context.Background()), test.ShouldBeNil)
+
+	j.pivotFS = nil
+	test.That(t, j.pivotInEnd(context.Background()), test.ShouldBeNil)
+}
