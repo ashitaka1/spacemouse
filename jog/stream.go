@@ -13,6 +13,8 @@ import (
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/spatialmath"
 	"go.viam.com/rdk/utils"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -312,6 +314,9 @@ func (j *jog) tickStreamed() {
 			// The arm ends the stream itself when something bumps it. The
 			// operator is at the controls, so the service stays started and
 			// the next move begins once the input has been neutral.
+			if rejectedAsInvalid(err) {
+				err = fmt.Errorf("%w; %s", err, j.limitsHint())
+			}
 			var ended *armEndedError
 			j.sessionFailed(fmt.Errorf("streamed move failed; the arm was stopped: %w", err), !errors.As(err, &ended))
 		}
@@ -819,6 +824,19 @@ func (e *armBusyError) Unwrap() error { return e.rpcErr }
 // error or a distinct status code has been asked of the Universal Robots
 // module (raised upstream: pending).
 const actuationInProgress = "an actuation is already in progress"
+
+// rejectedAsInvalid reports whether the arm rejected the stream as invalid,
+// as a UR arm does when the stream exceeds its speed or acceleration limits.
+// The arm reports no limits to clamp to (raised upstream:
+// https://github.com/viam-modules/universal-robots/issues/255).
+func rejectedAsInvalid(err error) bool {
+	return err != nil && status.Code(err) == codes.InvalidArgument
+}
+
+func (j *jog) limitsHint() string {
+	return fmt.Sprintf("the arm rejects a stream whose joint speed or acceleration exceeds its own limits, so set streamed_max_joint_vel_degs_per_sec (now %.0f) and streamed_max_joint_acc_degs_per_sec2 (now %.0f) below the arm's speed_degs_per_sec and acceleration_degs_per_sec2",
+		utils.RadToDeg(j.streamVelMaxRads), utils.RadToDeg(j.streamAccMaxRads))
+}
 
 // refused reports whether the error says that the arm refused a move because
 // another client's move was running.
