@@ -56,8 +56,8 @@ of blowing up.
 | `tick_hz`                 | `50`       | Drain loop rate.                                                         |
 | `auto_start`              | `true`; `false` in streamed mode | Engage on configure. When false, the arm is not driven until `start`. |
 | `streamed`                | `false`    | Drive the arm with one continuous streamed move per jog. See [Streamed mode](#streamed-mode). |
-| `streamed_max_joint_vel_degs_per_sec` | `30` | Streamed mode only. Velocity cap for every joint, in deg/s.         |
-| `streamed_max_joint_acc_degs_per_sec2` | `60` | Streamed mode only. Acceleration cap for every joint, in deg/s².   |
+| `streamed_max_joint_vel_degs_per_sec` | `30` | Streamed mode only. Velocity cap for every joint, in deg/s. Keep it below the arm's own `speed_degs_per_sec`. |
+| `streamed_max_joint_acc_degs_per_sec2` | `60` | Streamed mode only. Acceleration cap for every joint, in deg/s². Keep it below the arm's own `acceleration_degs_per_sec2`: a UR arm rejects a stream that exceeds its limits, and the service's `last_error` then names both settings. |
 | `streamed_runway_ms`      | `100`      | Streamed mode only. How far ahead of the arm the service keeps it supplied with trajectory points, in ms. At least `20`. |
 | `streamed_max_lag_ms`     | `200`      | Streamed mode only. How far behind the trajectory's clock the arm may be before the service ends the move, in ms, not counting the time the arm took to start. |
 | `streamed_start_allowance_ms` | `500`  | Streamed mode only. How long the arm may take to start on a move without that time counting toward `streamed_max_lag_ms`, in ms. |

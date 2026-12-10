@@ -13,6 +13,8 @@ import (
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/spatialmath"
 	"go.viam.com/rdk/utils"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -313,6 +315,9 @@ func (j *jog) tickStreamed() {
 			// operator is at the controls, so the service stays started and
 			// the next move begins once the input has been neutral.
 			var ended *armEndedError
+			if errors.As(err, &ended) && rejectedAsInvalid(ended.rpcErr) {
+				err = fmt.Errorf("%w; %s", err, j.limitsHint())
+			}
 			j.sessionFailed(fmt.Errorf("streamed move failed; the arm was stopped: %w", err), !errors.As(err, &ended))
 		}
 		j.moveMu.Lock()
@@ -822,6 +827,20 @@ const actuationInProgress = "an actuation is already in progress"
 
 // refused reports whether the error says that the arm refused a move because
 // another client's move was running.
+// rejectedAsInvalid reports whether the arm rejected the stream as invalid.
+// A UR arm does so when a point of the stream needs a joint speed or
+// acceleration past the arm's own limits, which it does not report.
+func rejectedAsInvalid(rpcErr error) bool {
+	return rpcErr != nil && status.Code(rpcErr) == codes.InvalidArgument
+}
+
+// limitsHint names the service's streamed limits and the arm's settings that
+// they must stay under.
+func (j *jog) limitsHint() string {
+	return fmt.Sprintf("the arm rejects a stream whose joint speed or acceleration exceeds its own limits, so set streamed_max_joint_vel_degs_per_sec (now %.0f) and streamed_max_joint_acc_degs_per_sec2 (now %.0f) below the arm's speed_degs_per_sec and acceleration_degs_per_sec2",
+		utils.RadToDeg(j.streamVelMaxRads), utils.RadToDeg(j.streamAccMaxRads))
+}
+
 func refused(rpcErr error) bool {
 	return rpcErr != nil && strings.Contains(rpcErr.Error(), actuationInProgress)
 }

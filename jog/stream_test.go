@@ -22,6 +22,8 @@ import (
 	"go.viam.com/rdk/testutils/inject"
 	injectmotion "go.viam.com/rdk/testutils/inject/motion"
 	"go.viam.com/test"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // A pose clear of the model's singularities, with room to move on every axis.
@@ -907,6 +909,39 @@ func TestStreamed_ArmFaultStopsTheArmAndLeavesTheServiceStarted(t *testing.T) {
 	j.tick()
 	a.waitForStream(t)
 	test.That(t, streamCount(a), test.ShouldEqual, 2)
+}
+
+// An arm that rejects the stream as invalid, as a UR arm does when the
+// stream's joint acceleration exceeds the arm's own limit, leaves the
+// operator a reason that names the settings to change.
+func TestStreamed_ArmThatRejectsTheStreamsLimitsNamesTheSettings(t *testing.T) {
+	j, a, in := streamedJog(t, nil)
+	a.failAt = 20
+	a.failErr = status.Error(codes.InvalidArgument, "joint 3 acceleration -58.8 exceeds limit 45.45")
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	waitForNoSession(t, j)
+
+	lastError, _ := j.status()["last_error"].(string)
+	test.That(t, lastError, test.ShouldContainSubstring, "exceeds limit 45.45")
+	test.That(t, lastError, test.ShouldContainSubstring, "streamed_max_joint_acc_degs_per_sec2 (now 60)")
+	test.That(t, lastError, test.ShouldContainSubstring, "acceleration_degs_per_sec2")
+}
+
+// Any other fault of the arm says nothing about the limits.
+func TestStreamed_ArmFaultOfAnotherKindDoesNotNameTheLimits(t *testing.T) {
+	j, a, in := streamedJog(t, nil)
+	a.failAt = 20
+	a.failErr = status.Error(codes.Internal, "protective stop")
+	in.fire(input.AbsoluteX, input.PositionChangeAbs, 1)
+	j.tick()
+	a.waitForStream(t)
+	waitForNoSession(t, j)
+
+	lastError, _ := j.status()["last_error"].(string)
+	test.That(t, lastError, test.ShouldContainSubstring, "protective stop")
+	test.That(t, lastError, test.ShouldNotContainSubstring, "streamed_max_joint")
 }
 
 const busyErrText = "rpc error: code = Internal desc = an actuation is already in progress"
