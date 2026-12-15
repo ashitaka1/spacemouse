@@ -156,6 +156,9 @@ type jog struct {
 	gripperName   string
 	gripperButton input.Control
 	gripperOpen   atomic.Bool
+	// gripperOpenCmd, when set, is the gripper DoCommand that the button
+	// sends in place of Open. Each start sets or clears it.
+	gripperOpenCmd atomic.Pointer[map[string]interface{}]
 
 	// The jog pivots at the gripper's frame, which it reads from pivotFS, or
 	// at the arm's end when no gripper is configured.
@@ -464,6 +467,11 @@ func (j *jog) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[st
 	}
 	switch name {
 	case "start":
+		open, err := gripperOpenCommand(cmd)
+		if err != nil {
+			return nil, err
+		}
+		j.gripperOpenCmd.Store(open)
 		j.start()
 	case "stop":
 		j.stop(ctx)
@@ -472,6 +480,18 @@ func (j *jog) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[st
 		return nil, fmt.Errorf("unknown command %v", name)
 	}
 	return j.status(), nil
+}
+
+func gripperOpenCommand(cmd map[string]interface{}) (*map[string]interface{}, error) {
+	v, ok := cmd["gripper_open"]
+	if !ok || v == nil {
+		return nil, nil
+	}
+	open, ok := v.(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("gripper_open must be a DoCommand map, got %T", v)
+	}
+	return &open, nil
 }
 
 func (j *jog) start() {

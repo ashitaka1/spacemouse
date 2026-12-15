@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -400,6 +401,54 @@ func TestGripperButton_OnlyWhileEngaged(t *testing.T) {
 	press("second press after start", 1, 1)
 	j.stop(context.Background())
 	press("after stop", 1, 1)
+}
+
+func TestGripperButton_OpensWithTheCommandThatStartGives(t *testing.T) {
+	j := fiftyHz(t, 0.1)
+	j.engaged.Store(false)
+	g := &inject.Gripper{}
+	var sent []string
+	g.OpenFunc = func(context.Context, map[string]interface{}) error {
+		sent = append(sent, "Open")
+		return nil
+	}
+	g.GrabFunc = func(context.Context, map[string]interface{}) (bool, error) {
+		sent = append(sent, "Grab")
+		return true, nil
+	}
+	g.DoFunc = func(_ context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
+		sent = append(sent, fmt.Sprintf("DoCommand %v", cmd))
+		return map[string]interface{}{}, nil
+	}
+	j.gripper = g
+	j.gripperButton = input.ButtonMenu
+	fake := &fakeInput{callbacks: map[axisKey]input.ControlFunction{}}
+	test.That(t, j.subscribe(context.Background(), fake), test.ShouldBeNil)
+	press := func() { fake.fire(input.ButtonMenu, input.ButtonPress, 1) }
+
+	_, err := j.DoCommand(context.Background(), map[string]interface{}{
+		"command": "start", "gripper_open": map[string]interface{}{"set": 153.0},
+	})
+	test.That(t, err, test.ShouldBeNil)
+	press()
+	press()
+	test.That(t, sent, test.ShouldResemble, []string{"DoCommand map[set:153]", "Grab"})
+
+	sent = nil
+	_, err = j.DoCommand(context.Background(), map[string]interface{}{"command": "start"})
+	test.That(t, err, test.ShouldBeNil)
+	press()
+	test.That(t, sent, test.ShouldResemble, []string{"Open"})
+}
+
+func TestStart_RefusesAGripperOpenThatIsNotACommand(t *testing.T) {
+	j := fiftyHz(t, 0.1)
+	j.engaged.Store(false)
+
+	_, err := j.DoCommand(context.Background(), map[string]interface{}{"command": "start", "gripper_open": 153.0})
+
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, j.engaged.Load(), test.ShouldBeFalse)
 }
 
 var (

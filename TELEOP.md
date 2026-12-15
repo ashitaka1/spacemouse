@@ -104,7 +104,7 @@ is deflected: the arm moves only after every axis has been inside the deadband.
 
 | command                   | effect                                                                   |
 |---------------------------|--------------------------------------------------------------------------|
-| `{"command": "start"}`    | Engage. The teleop pipeline opens on the next deflection.                |
+| `{"command": "start"}`    | Engage. The teleop pipeline opens on the next deflection. With `"gripper_open"`, a DoCommand map such as `{"set": 153}`, the gripper button opens the gripper by sending that DoCommand to it in place of `Open`, until the next `start`; a `start` without it opens with `Open`. |
 | `{"command": "stop"}`     | Disengage; the gripper button is ignored until `start`. Parks the arm at its current pose and closes the pipeline; returns once no further goal will be sent. In streamed mode, brakes the arm to rest and returns once the arm has finished the streamed move. |
 | `{"command": "status"}`   | No change.                                                               |
 
