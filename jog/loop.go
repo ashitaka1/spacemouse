@@ -65,7 +65,7 @@ func (j *jog) toggleGripper(ctx context.Context, _ input.Event) {
 	}
 	opening := !j.gripperOpen.Load()
 	if opening {
-		if err := j.gripper.Open(ctx, nil); err != nil {
+		if err := j.openGripper(ctx); err != nil {
 			j.logger.CWarnw(ctx, "gripper open failed", "err", err)
 			return
 		}
@@ -76,6 +76,14 @@ func (j *jog) toggleGripper(ctx context.Context, _ input.Event) {
 		}
 	}
 	j.gripperOpen.Store(opening)
+}
+
+func (j *jog) openGripper(ctx context.Context) error {
+	if open := j.gripperOpenCmd.Load(); open != nil {
+		_, err := j.gripper.DoCommand(ctx, *open)
+		return err
+	}
+	return j.gripper.Open(ctx, nil)
 }
 
 func (j *jog) drainLoop() {
